@@ -28,7 +28,7 @@ Every item carries three things, always: **how much it frees**, **the proof of t
 
 Not a safety toggle, a design constraint. reckon's own files go inside `~/.cache/reckon/`; outside it, it writes two, each only on a command you type: `./reckon-report.txt` (`reckon report`) and `~/Library/LaunchAgents/com.reckon.archive.plist` (`reckon archive --install`; `--uninstall` removes it). It reads your machine, works out what it thinks, and shows you the proof. Anything that changes your machine (sudo, DNS and `/etc/hosts` among it) is handed to you as a command to run yourself.
 
-The one way reckon acts, decided on 2026-10-07: **reckon never does anything you did not click, and never anything outside its table of actions.** On the Memory and Pressure tabs a row it is sure enough about (`high` or `medium`) gets a **Do** button that can quit an app gracefully (it asks to save first), stop orphaned processes, shut iOS simulators down, quit a Docker VM with no container running, end an idle AI session, stop orphaned MCP or tool servers, or unload a model Ollama keeps in memory (table below). The page sends only the row's id; the server measures the target again, shows a preview with the proof and what you lose, waits for your Confirm and five seconds you can cancel, runs the fixed command with no shell and no sudo, and shows memory before and after. Each one is logged in `~/.cache/reckon/actions.log`.
+How reckon acts from the panel, decided on 2026-10-07: **reckon never does anything you did not click, and never anything outside its table of actions.** One exception to the click, decided on 2026-11-24: the session archiver (`reckon archive --run` and `--every`, `reckon watch --pet`, and the login agent) ends idle Claude Code sessions with no click, no preview and no countdown. Someone turned it on by typing a command; it judges each session again just before the stop, by [its own rule](#archiving-idle-claude-code-sessions-if-you-ask), and records it in `~/.cache/reckon/actions.log`. On the Memory and Pressure tabs a row it is sure enough about (`high` or `medium`) gets a **Do** button that can quit an app gracefully (it asks to save first), stop orphaned processes, shut iOS simulators down, quit a Docker VM with no container running, end an idle AI session, stop orphaned MCP or tool servers, or unload a model Ollama keeps in memory (table below). The page sends only the row's id; the server measures the target again, shows a preview with the proof and what you lose, waits for your Confirm and five seconds you can cancel, runs the fixed command with no shell and no sudo, and shows memory before and after. Each one is logged in `~/.cache/reckon/actions.log`.
 
 For people who work with AI tools all day, three of those memory rows, each judged again at the click with the same rules it was offered on:
 
@@ -118,7 +118,7 @@ The repo carries step-by-step skills for agents that have a shell, so you can sa
 | `/reckon-watch` | one reading, or the watcher on and off (only when you ask by name; `--corner` and `--pet` only when you ask for them) |
 | `/reckon-report` | writes the diagnostic file for you to read before you share it |
 
-Other agents (Cursor, Codex, Gemini CLI) can read [AGENTS.md](AGENTS.md), which holds the same rules in 39 lines. Every skill carries one rule above the rest: **the agent never runs a command that reckon prints.** It shows it to you, and you run it. The same goes for the panel's "Do" buttons: an agent never calls `/api/act/*` and never clicks them; it points to the row and you click. A test in `bin/check.js` refuses a skill that could be read as permission to do otherwise.
+Other agents (Cursor, Codex, Gemini CLI) can read [AGENTS.md](AGENTS.md), which holds the same rules in at most 60 lines. Every skill carries one rule above the rest: **the agent never runs a command that reckon prints.** It shows it to you, and you run it. The same goes for the panel's "Do" buttons: an agent never calls `/api/act/*` and never clicks them; it points to the row and you click. A test in `bin/check.js` refuses a skill that could be read as permission to do otherwise.
 
 The skills live in the repo, not in the npm package, so they work from a clone, not from `npx`.
 
@@ -261,12 +261,24 @@ node bin/reckon archive --install    # macOS: run --every 5 at every login, from
 node bin/reckon archive --uninstall  # remove that login agent
 ```
 
-The login agent logs to `~/.cache/reckon/archive.launchd.log`. It shares one lock with
-`reckon watch --pet`, so only one archiving loop runs at a time: while another loop holds the lock,
-the agent exits and launchd tries again 5 minutes later; while the agent holds it, the pet's watcher
-says its archiver did not start and goes on watching. `--no-archive` turns off the pet's loop, not the
-login agent. The plist names the Node and the copy of reckon that installed it: if either one moves
-(a Node upgrade can do that), run `--install` again.
+The login agent logs to `~/.cache/reckon/archive.launchd.log`. It shares one lock,
+`~/.cache/reckon/archive.pid`, with `reckon archive --every` and `reckon watch --pet`, so that one
+archiving loop runs at a time: while another loop holds the lock, the agent exits and launchd tries
+again 5 minutes later; while the agent holds it, the pet's watcher says its archiver did not start and
+goes on watching. A loop that finds another archiver holding its lock stops itself before its next
+pass. `--no-archive` turns off the pet's loop, not the login agent. The plist names the Node and the
+copy of reckon that installed it: if either one moves (a Node upgrade can do that), run `--install`
+again.
+
+The lock has limits:
+
+- Two loops can run at once, and their passes can overlap, until the next pass at which the one that
+  lost the file can read it. It takes a process frozen for more than 250 ms while taking the lock, or
+  the file removed (by hand, or by a cache cleaner) while a loop runs or a lock is being taken.
+- A reckon older than this version neither checks the lock again nor stops. **Before upgrading** from
+  an earlier version, stop the login agent (`reckon archive --uninstall`) and `reckon watch --pet`;
+  after upgrading, run `reckon archive --install` again.
+- A lock file that cannot be read is never taken. If it stays unreadable, remove it by hand.
 
 A session stays alive when its conversation (or a subagent's) was written within the threshold, its
 terminal was used, it uses 2% of a core or more, it runs anything but its own idle tool servers, it
@@ -385,9 +397,15 @@ surface. Nothing else needs to change.
 
 ## What it does not do yet
 
-- **It deletes nothing you did not click.** The only things it can do are the rows of the table
-  in `lib/act.js` (memory: quit an app, stop processes, shut simulators down, quit an idle Docker
-  VM, end an idle AI session, stop orphaned tool servers, unload an Ollama model; disk: the table above), each after a preview, a Confirm and a five-second countdown. The
+- **It deletes nothing of yours that you did not click.** What a click can do is the rows of the
+  table in `lib/act.js` (memory: quit an app, stop processes, shut simulators down, quit an idle Docker
+  VM, end an idle AI session, stop orphaned tool servers, unload an Ollama model; disk: the table above), each after a preview, a Confirm and a five-second countdown. One thing runs
+  without them: the session archiver, once you turn it on by typing a command, ends idle Claude Code
+  sessions and records each in `actions.log`; their conversations stay on disk. The files reckon
+  removes without a click are its own: the `archive.pid` lock when its loop ends, the temporary
+  `archive.pid.<pid>.tmp` made while taking that lock, the login agent's plist on `--uninstall` or
+  when every try of `--install` to load it fails, and what the agent's log holds once it passes 1 MB
+  (its other logs are trimmed too). The
   disk actions run on a Mac; on Windows those rows stay text to copy. Some things will **never** get a button: anything that needs
   `sudo`, DNS changes, `/etc/hosts`, Time Machine snapshots, `purge` (a placebo: it empties a file
   cache macOS already treats as free memory), an automatic `kill -9` (only ever offered as its

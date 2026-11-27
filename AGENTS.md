@@ -1,7 +1,9 @@
 # AGENTS.md
 
 reckon is a local dashboard that tells you what to do about disk and memory.
-It deletes nothing a person did not click, and you may not delete anything.
+It deletes nothing of a person's that they did not click. Without a click it removes only its own
+files (the archiver's lock and its `.tmp`, the login agent's plist on `--uninstall` or a failed
+`--install`, old log content). You may not delete anything.
 
 ## Hard rules
 

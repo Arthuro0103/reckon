@@ -12,7 +12,7 @@ This is the rule the whole project is built to prove, not a default that can be 
 for one feature. reckon reads your machine, works out what it thinks, hands you the exact
 command, and stops. You run it.
 
-**The one exception, decided by the owner on 2026-10-07:** *reckon never does anything you
+**An exception, decided by the owner on 2026-10-07:** *reckon never does anything you
 did not click, and never anything outside the table of actions.* `lib/act.js` holds that
 table (memory: quit an app gracefully, stop orphaned processes with SIGTERM and, as a separate
 later click, SIGKILL, shut iOS simulators down, quit an idle Docker Desktop, end an idle AI
@@ -21,7 +21,15 @@ disk: clear a cache
 the table names, remove a parked repository's `node_modules`, `git worktree remove` without
 `--force`, move what is yours to the Trash, prune Docker without `-a` or `--volumes`, empty the
 Trash after two confirmations). A file is removed only by `safeRemove()` in that file. Everything else
-still ends as text. What an action must have, or the pull request is declined:
+still ends as text.
+
+**And one exception to the click, decided by the owner on 2026-11-24:** the session archiver
+(`reckon archive --run` and `--every`, `reckon watch --pet`, and the login agent) ends idle Claude
+Code sessions with no click, no preview and no countdown. It runs one row of the table,
+`archive-ai-session`, only from `archiveIdle()` and never from the panel, after someone turned it on by
+typing a command; each session is judged again just before the stop and recorded in `actions.log`.
+
+What an action must have, or the pull request is declined:
 
 - **A row in the table, and nowhere else.** No other file may run a command that changes
   state (`kill`, `osascript … quit`, `xcrun simctl shutdown`, `rm`, `trash`). `bin/check.js`

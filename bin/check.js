@@ -1112,61 +1112,335 @@ async function archiveSessions() {
   else fail('an idle threshold under 5 minutes was accepted');
 }
 
-// A lock file left by a forced restart: its pid holds the lock only while that process can be a
-// reckon archiver. The pid written is a live one (this process's parent); commandOf is a fake,
-// except in the last two cases, which ask the real ps about a child of this test.
+// A lock file left by a forced restart, and every other way two archivers could meet at it. The
+// homes are temporary. A live pid written into a lock is this process's parent, this process, or a
+// child of the test; commandOf is a fake except where the last cases ask the real ps about a child.
 async function archiveLock() {
   const os = require('node:os');
-  const { spawn } = require('node:child_process');
+  const { spawn, spawnSync } = require('node:child_process');
   const loopMod = require('../lib/archiveloop');
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-lock-check-'));
-  const file = loopMod.lockFile(home);
-  const kids = [];
+  const homes = [], kids = [];
+  const folder = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-lock-check-')); homes.push(d); return d; };
+  // A fresh temporary home with its cache folder, and the lock file in it.
+  const fresh = () => { const home = folder(); const file = loopMod.lockFile(home); fs.mkdirSync(path.dirname(file), { recursive: true }); return { home, file }; };
+  const child = (...args) => { const k = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ...args], { stdio: 'ignore' }); kids.push(k); return k; };
+  const noSleep = () => {};
+  const left = (file) => fs.readdirSync(path.dirname(file)).filter((n) => n.endsWith('.tmp'));
+  const text = (file) => fs.readFileSync(file, 'utf8');
+  const me = String(process.pid);
+  const archiverLine = 'node /x/bin/reckon archive --every 5';
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const { home, file } = fresh();
     const take = (pid, opts) => {
       fs.writeFileSync(file, String(pid));
-      const r = loopMod.takeLock(home, opts);
-      const holder = fs.readFileSync(file, 'utf8');
+      const r = loopMod.takeLock(home, { sleep: noSleep, ...opts });
+      const holder = text(file);
       if (r.ok) r.release();
       return { ok: !!r.ok, pid: r.pid, holder };
     };
-    const taken = (x) => x.ok && x.holder === String(process.pid);
+    const taken = (x) => x.ok && x.holder === me;
     const refused = (x, pid) => !x.ok && x.pid === pid && x.holder === String(pid);
+
+    const dead = spawnSync(process.execPath, ['-e', '']).pid;
+    const gone = take(dead, { commandOf: () => archiverLine });
+    if (dead > 1 && taken(gone)) ok('a lock left by a pid that is no longer alive is taken, whatever that command line would say');
+    else fail('the lock of a dead pid was not taken', JSON.stringify({ dead, gone }));
+
     const cases = [
       ['/usr/sbin/cfprefsd agent', true],
       ['node /x/reckon/bin/reckon archive --every 5', false],
       ['node /x/reckon/bin/reckon watch --pet', false],
       ['node /x/reckon/bin/check.js', true],
       [null, false],
+      ['/Applications/reckon-macos-arm64 archive --every 5', false],
+      ['/x/reckon-macos-x64 watch --pet', false],
+      ['reckon-windows-x64.exe archive --every 5', false],
+      ['/x/rk archive --every 5', true],
+      ['/x/reckoner archive --every 5', true],
+      ['archive /x/bin/reckon', true],
+      ['node /x/reckon/bin/check.js archive', true],
+      ['node /x/bin/reckon report', true],
     ];
     const wrong = cases.map(([line, free]) => ({ line, free, got: take(process.ppid, { commandOf: () => line }) }))
       .filter((c) => !(c.free ? taken(c.got) : refused(c.got, process.ppid)));
-    if (!wrong.length) ok('a live pid holds the archiver lock only when its command line is `reckon archive` or `reckon watch`, or cannot be read');
+    if (!wrong.length) ok(`a live pid holds the archiver lock only when its command line cannot be read or has reckon (or reckon-<something>) followed by archive or watch, in ${cases.length} command lines`);
     else fail('the archiver lock judged a pid wrong', JSON.stringify(wrong));
+
     let asked = 0;
-    const own = take(process.pid, { commandOf: () => { asked++; return '/usr/sbin/cfprefsd agent'; } });
-    if (refused(own, process.pid) && asked === 0) ok('a lock holding this very pid is busy, and nobody is asked about it');
-    else fail('the lock of this process was judged by its command line', JSON.stringify({ own, asked }));
+    const counting = { sleep: noSleep, commandOf: () => { asked++; return '/usr/sbin/cfprefsd agent'; } };
+    fs.writeFileSync(file, me);
+    const leftover = loopMod.takeLock(home, counting);
+    const mineNow = text(file);
+    const second = loopMod.takeLock(home, counting);
+    if (leftover.ok && mineNow === me && !second.ok && second.pid === process.pid && text(file) === me && asked === 0) {
+      ok('a lock holding this very pid is taken when this process did not take it, and busy while it holds it; nobody is asked about it');
+    } else fail('the lock of this process was judged wrong', JSON.stringify({ leftover: !!leftover.ok, second, mineNow, asked }));
+    if (leftover.ok) leftover.release();
+
+    const empty = fresh();
+    fs.writeFileSync(empty.file, '');
+    const waits = [];
+    const waited = loopMod.takeLock(empty.home, { sleep: (ms) => waits.push(ms), commandOf: () => archiverLine });
+    if (waited.ok && text(empty.file) === me && JSON.stringify(waits) === '[250,250]') ok('an empty lock file is taken after 250 ms for its writer, and 250 ms to see who won');
+    else fail('an empty lock file was handled wrong', JSON.stringify({ waited, waits }));
+    if (waited.ok) waited.release();
+
+    // The file changes while the pid in it is judged: the first question rewrites it.
+    const other = child();
+    const during = (childArchives) => {
+      const t = fresh();
+      fs.writeFileSync(t.file, String(process.ppid));
+      let questions = 0;
+      const r = loopMod.takeLock(t.home, { sleep: noSleep, commandOf: (pid) => {
+        if (!questions++) { fs.writeFileSync(t.file, String(other.pid)); return '/usr/sbin/cfprefsd agent'; }
+        return childArchives && pid === other.pid ? archiverLine : '/usr/sbin/cfprefsd agent';
+      } });
+      const got = { ok: !!r.ok, pid: r.pid, holder: text(t.file), questions, left: left(t.file) };
+      if (r.ok) r.release();
+      return got;
+    };
+    const a = during(true), b = during(false);
+    if (!a.ok && a.pid === other.pid && a.holder === String(other.pid) && !a.left.length) ok('a lock rewritten by an archiver while the old one was judged is not replaced');
+    else fail('a lock that changed during the judging was overwritten', JSON.stringify(a));
+    if (b.ok && b.holder === me && b.questions >= 2 && !b.left.length) ok('a lock rewritten during the judging by something else is judged again, then taken');
+    else fail('a lock that changed to another stale pid was handled wrong', JSON.stringify(b));
+
+    if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) ok('(an unreadable lock file cannot be made here: skipped)');
+    else {
+      const t = fresh();
+      fs.writeFileSync(t.file, '4242');
+      fs.chmodSync(t.file, 0o000);
+      let r;
+      try { r = loopMod.takeLock(t.home, { sleep: noSleep }); } finally { fs.chmodSync(t.file, 0o600); }
+      if (!r.ok && r.error.includes(t.file) && /EACCES/.test(r.error) && /remove it/.test(r.error) && text(t.file) === '4242') {
+        ok('a lock file that cannot be read is never taken: the error names it, says EACCES and says to remove it');
+      } else fail('an unreadable lock file was handled wrong', JSON.stringify(r));
+    }
+
+    const first = fresh(), other2 = fresh();
+    const l1 = loopMod.takeLock(first.home, { sleep: noSleep }), l2 = loopMod.takeLock(other2.home, { sleep: noSleep });
+    if (l1.ok) l1.release();
+    if (l1.ok && l2.ok && !fs.existsSync(first.file) && text(other2.file) === me) ok('releasing the lock of one home leaves the lock of another');
+    else fail('two homes shared a lock', JSON.stringify({ l1: l1.ok, l2: l2.ok }));
+    if (l2.ok) l2.release();
+
+    const x = fresh(), y = fresh();
+    const both = spawnSync(process.execPath, ['-e', `
+      const m = require(${JSON.stringify(path.join(ROOT, 'lib/archiveloop.js'))});
+      const got = ${JSON.stringify([x.home, y.home])}.map((h) => !!m.takeLock(h, { sleep: () => {} }).ok);
+      process.stdout.write(JSON.stringify([got, ${JSON.stringify([x.file, y.file])}.map((f) => require('node:fs').existsSync(f))]));
+    `], { encoding: 'utf8', timeout: 20000 });
+    if (both.status === 0 && both.stdout === '[[true,true],[true,true]]' && !fs.existsSync(x.file) && !fs.existsSync(y.file)) {
+      ok('a process that exits without releasing leaves no lock behind, in either of two homes');
+    } else fail('a lock was left behind at exit', JSON.stringify({ status: both.status, out: both.stdout, err: both.stderr }));
+
+    if (process.platform !== 'win32') {
+      const t = fresh();
+      const real = fs.realpathSync(t.home);
+      const link = path.join(folder(), 'link');
+      fs.symlinkSync(real, link);
+      const held = loopMod.takeLock(real, { sleep: noSleep });
+      let questions = 0;
+      const again = loopMod.takeLock(link, { sleep: noSleep, commandOf: () => { questions++; return null; } });
+      if (held.ok && !again.ok && again.pid === process.pid && questions === 0) ok('a home reached through a symlink has the same lock as the home itself');
+      else fail('two spellings of one home are two locks', JSON.stringify({ held: held.ok, again }));
+      if (again.ok) again.release();
+      if (held.ok) held.release();
+    }
+
+    const flat = fresh();
+    const link = fs.linkSync;
+    let got, after;
+    try {
+      fs.linkSync = () => { throw Object.assign(new Error('fake: no hard links here'), { code: 'EPERM' }); };
+      got = loopMod.takeLock(flat.home, { sleep: noSleep });
+      after = loopMod.takeLock(flat.home, { sleep: noSleep });
+    } finally { fs.linkSync = link; }
+    if (got.ok && text(flat.file) === me && !left(flat.file).length && !after.ok && after.pid === process.pid) ok('where hard links are refused the lock is still taken, whole, with no temp file left, and busy afterwards');
+    else fail('the lock without hard links is wrong', JSON.stringify({ got, after }));
+    if (got.ok) got.release();
 
     fs.writeFileSync(file, String(process.ppid));
     const act = { archiveIdle: async () => ({ ok: true, results: [] }) };
-    const held = loopMod.start({ act, home, commandOf: () => 'node /x/bin/reckon archive --every 5' });
+    const held = loopMod.start({ act, home, commandOf: () => archiverLine, sleep: noSleep });
     if (held.pid === process.ppid && /already runs/.test(held.error || '')) ok('start() passes commandOf on and answers at once');
     else { fail('start() ignored commandOf', JSON.stringify(held)); if (held.stop) await held.stop(); }
 
     if (process.platform === 'win32') return;
     // A path longer than a terminal line: ps must not cut it before `archive`.
-    const child = (...args) => { const k = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', ...args], { stdio: 'ignore' }); kids.push(k); return k; };
-    const archiver = child(`/tmp/${'long-folder/'.repeat(20)}bin/reckon`, 'archive', '--every', '5');
-    const stranger = child('/tmp/reckon/bin/check.js');
+    const archiver = child('--', `/tmp/${'long-folder/'.repeat(20)}bin/reckon`, 'archive', '--every', '5');
+    const stranger = child('--', '/tmp/reckon/bin/check.js');
     await new Promise((r) => setTimeout(r, 200));
     const real = [take(archiver.pid), take(stranger.pid)];
     if (refused(real[0], archiver.pid) && taken(real[1])) ok('read with the real ps: a long `reckon archive` line holds the lock, another process does not');
     else fail('the real command line was judged wrong', JSON.stringify(real));
   } finally {
     for (const k of kids) k.kill();
-    fs.rmSync(home, { recursive: true, force: true });
+    for (const h of homes) fs.rmSync(h, { recursive: true, force: true });
+  }
+}
+
+// Before every pass the loop reads its lock again. The engine is a fake, and every change to the
+// file is made inside a numbered pass of it, never by a timer of this test.
+async function archiveLoopPasses() {
+  const os = require('node:os');
+  const { spawnSync } = require('node:child_process');
+  const loopMod = require('../lib/archiveloop');
+  const homes = [];
+  const fresh = () => { const home = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-loop-check-')); homes.push(home); return home; };
+  const me = String(process.pid);
+  const archiverLine = 'node /x/bin/reckon archive --every 5';
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const until = async (cond) => { for (let i = 0; i < 300 && !cond(); i++) await pause(10); };
+  // Runs a loop until `done`, then a little longer, and says what happened.
+  const run = async (onPass, done, { before = () => {} } = {}) => {
+    const home = fresh(), file = loopMod.lockFile(home);
+    const notes = [];
+    let passes = 0;
+    const act = { archiveIdle: async () => { onPass(++passes, file); return { ok: true, results: [] }; } };
+    const loop = loopMod.start({ act, home, everyMs: 30, onNote: (t) => notes.push(t), commandOf: () => archiverLine, sleep: () => {} });
+    if (loop.error) return { notes, passes, error: loop.error };
+    try {
+      await until(() => done({ notes, passes }));
+      await pause(150);
+    } finally {
+      before(file);
+      await loop.stop();
+    }
+    let after = null;
+    try { after = fs.readFileSync(file, 'utf8'); } catch { /* removed */ }
+    return { notes, passes, after };
+  };
+  try {
+    const calm = await run(() => {}, (s) => s.passes >= 3);
+    if (calm.passes >= 3 && !calm.notes.length && calm.after === null) ok('a loop whose lock stays put passes again and again, says nothing about it, and removes it at stop()');
+    else fail('an undisturbed loop went wrong', JSON.stringify(calm));
+
+    let atSecond = null;
+    const removed = await run((n, file) => {
+      if (n === 1) fs.rmSync(file);
+      if (n === 2) { try { atSecond = fs.readFileSync(file, 'utf8'); } catch { atSecond = 'gone'; } }
+    }, (s) => s.passes >= 3);
+    if (atSecond === me && removed.passes >= 3 && removed.notes.length === 1 && /took the lock again/.test(removed.notes[0])) {
+      ok('a lock file removed during a pass is taken again before the next one, and the loop says so');
+    } else fail('a removed lock file was not taken again', JSON.stringify({ atSecond, removed }));
+
+    const lost = await run((n, file) => { if (n === 1) fs.writeFileSync(file, String(process.ppid)); }, (s) => s.notes.length >= 1);
+    if (lost.passes === 1 && lost.notes.length === 1 && lost.notes[0].includes(`pid ${process.ppid}`) && lost.after === String(process.ppid)) {
+      ok('a loop that finds another archiver in its lock passes no more, names its pid and leaves the file, even at stop()');
+    } else fail('a loop that lost its lock went on, or removed the other lock', JSON.stringify(lost));
+
+    if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) ok('(an unreadable lock file cannot be made here: skipped)');
+    else {
+      let locked = null;
+      const blind = await run((n, file) => { if (n === 1) { fs.chmodSync(file, 0o000); locked = file; } }, (s) => s.passes >= 4,
+        { before: () => { if (locked) fs.chmodSync(locked, 0o600); } });
+      if (blind.passes >= 4 && !blind.notes.length) ok('a lock file that cannot be read for a while does not stop the loop that holds it');
+      else fail('a loop stopped over a read error', JSON.stringify(blind));
+    }
+
+    // In a child that makes no timer of its own and never calls process.exit: a stopped loop must
+    // leave nothing that keeps the process alive.
+    const home = fresh();
+    const r = spawnSync(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      const m = require(${JSON.stringify(path.join(ROOT, 'lib/archiveloop.js'))});
+      const home = ${JSON.stringify(home)};
+      let passes = 0;
+      const act = { archiveIdle: async () => { if (++passes === 1) fs.writeFileSync(m.lockFile(home), String(process.ppid)); return { ok: true, results: [] }; } };
+      m.start({ act, home, everyMs: 50, commandOf: () => 'node /x/bin/reckon archive --every 5', onNote: console.log });
+      process.on('exit', () => console.log('PASSES ' + passes));
+    `], { encoding: 'utf8', timeout: 10000 });
+    if (r.status === 0 && r.stdout.includes(`pid ${process.pid}`) && /PASSES 1\n/.test(r.stdout)) ok('a process whose loop stopped itself exits on its own, status 0, after saying who holds the lock');
+    else fail('a stopped loop kept its process alive, or exited wrong', JSON.stringify({ status: r.status, signal: r.signal, out: r.stdout, err: r.stderr }));
+  } finally { for (const h of homes) fs.rmSync(h, { recursive: true, force: true }); }
+}
+
+// Three real processes reach for one lock in the same millisecond. Each runs a small script named
+// `reckon`, started as `reckon archive`, so the others judge it an archiver by the real ps. It calls
+// takeLock and nothing else: no engine, and no signal to anybody.
+async function archiveLockRace() {
+  if (process.env.RECKON_CHECK_CHILD) { ok('(real-process lock race runs once, in the parent suite)'); return; }
+  const os = require('node:os');
+  const { spawn, spawnSync } = require('node:child_process');
+  const loopMod = require('../lib/archiveloop');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-race-check-'));
+  const kids = [];
+  const script = path.join(base, 'reckon');
+  fs.writeFileSync(script, `'use strict';
+const { takeLock } = require(${JSON.stringify(path.join(ROOT, 'lib/archiveloop.js'))});
+const [home, instant] = [process.argv[3], Number(process.argv[4])];
+let sleeps = 0;
+const sleep = (ms) => { sleeps++; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+setTimeout(() => {
+  while (Date.now() < instant) {}
+  const began = Date.now();
+  const r = takeLock(home, { sleep });
+  process.stdout.write(JSON.stringify({ ok: !!r.ok, tookMs: Date.now() - began, sleeps }) + '\\n');
+  // The winner holds the lock until the test closes its stdin; the others have nothing left to do.
+  if (r.ok) process.stdin.resume();
+}, Math.max(0, instant - Date.now() - 30));
+`);
+  // One round: three children, one answer each, all let go afterwards.
+  const round = async (prepare) => {
+    const home = fs.mkdtempSync(path.join(base, 'home-'));
+    const file = loopMod.lockFile(home);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    prepare(file);
+    const instant = Date.now() + 350;
+    const three = [0, 1, 2].map(() => {
+      const k = spawn(process.execPath, [script, 'archive', home, String(instant)], { stdio: ['pipe', 'pipe', 'pipe'] });
+      kids.push(k);
+      let out = '', err = '', answer;
+      const said = new Promise((resolve) => { answer = resolve; });
+      const closed = new Promise((resolve) => k.on('close', resolve));
+      k.stdout.on('data', (d) => { out += d; if (out.includes('\n')) answer(); });
+      k.stderr.on('data', (d) => { err += d; });
+      closed.then(() => answer());
+      const late = setTimeout(() => k.kill(), 15000);
+      closed.then(() => clearTimeout(late));
+      return { k, said, closed, read: () => { try { return JSON.parse(out); } catch { return { broken: err || out || 'no answer' }; } } };
+    });
+    await Promise.all(three.map((c) => c.said));
+    const answers = three.map((c) => c.read());
+    for (const c of three) c.k.stdin.end();
+    await Promise.all(three.map((c) => c.closed));
+    const oks = answers.filter((x) => x.ok).length;
+    const broken = answers.some((x) => x.broken);
+    // Stalled: more than 250 ms spent outside the waits, long enough to break the settle time.
+    const stalled = answers.some((x) => x.tookMs - 250 * x.sleeps > 250);
+    return { oks, answers, verdict: !broken && oks === 1 ? 'one' : !broken && oks > 1 && stalled ? 'inconclusive' : 'wrong' };
+  };
+  try {
+    const dead = spawnSync(process.execPath, ['-e', '']).pid;
+    const scenarios = [
+      ['no lock file', () => {}],
+      ['a dead pid in the file', (f) => fs.writeFileSync(f, String(dead))],
+      ['an empty file', (f) => fs.writeFileSync(f, '')],
+    ];
+    if (process.platform !== 'win32') {
+      const stranger = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      kids.push(stranger);
+      scenarios.push(['a live pid of another program', (f) => fs.writeFileSync(f, String(stranger.pid))]);
+    }
+    for (const [what, prepare] of scenarios) {
+      let bad = null;
+      const unsure = [];
+      for (let n = 0; n < 3 && !bad; n++) {
+        let r = await round(prepare);
+        if (r.verdict === 'inconclusive') {
+          r = await round(prepare);
+          if (r.verdict === 'inconclusive') unsure.push(r.answers);
+        }
+        if (r.verdict === 'wrong') bad = r;
+      }
+      if (bad) fail(`three processes and ${what}: not exactly one owner`, JSON.stringify(bad.answers));
+      else if (unsure.length) ok(`three processes and ${what}: inconclusive, a stalled process in a round and in its rerun: ${JSON.stringify(unsure)}`);
+      else ok(`three processes and ${what}: exactly one takes the lock, in 3 rounds`);
+    }
+  } finally {
+    for (const k of kids) if (k.exitCode === null && k.signalCode === null) k.kill();
+    fs.rmSync(base, { recursive: true, force: true });
   }
 }
 
@@ -1197,24 +1471,27 @@ function loginAgent() {
     const PRINT = ['launchctl', 'print', 'gui/501/com.reckon.archive'];
     const OUT = ['launchctl', 'bootout', 'gui/501/com.reckon.archive'];
     const IN = ['launchctl', 'bootstrap', 'gui/501', file];
-    // A launchd that remembers what it holds. `refusals`: bootstraps that fail first. `sticky`:
-    // bootout changes nothing. `slow`: questions still answered "loaded" after a bootout.
-    const launchd = ({ loaded = false, refusals = 0, sticky = false, lists = true, mute = false, slow = 0 } = {}) => {
+    // A launchd that remembers what it holds. `refusals`: bootstraps that fail first, as a count or
+    // as the text of each failure. `loads`: a failed bootstrap leaves the agent loaded all the same.
+    // `sticky`: bootout changes nothing. `slow`: questions still answered "loaded" after a bootout.
+    // `mute`: no question is answered, or only the first ones as a number.
+    const launchd = ({ loaded = false, refusals = 0, loads = false, sticky = false, lists = true, mute = false, slow = 0 } = {}) => {
       const calls = [], waits = [], onDisk = [];
-      let held = loaded, going = 0;
+      const texts = Array.isArray(refusals) ? [...refusals] : Array(refusals).fill('fake bootstrap failure');
+      let held = loaded, going = 0, mutes = mute === true ? Infinity : Number(mute);
       const refuse = (what, status) => Object.assign(new Error(`fake ${what} failure`), { status });
       const exec = (cmd, args) => {
         calls.push([cmd, ...args]);
         onDisk.push(fs.existsSync(file));
         if (args[0] === 'print') {
-          if (mute) throw Object.assign(new Error('fake spawn failure'), { status: null });
+          if (mutes > 0) { mutes--; throw Object.assign(new Error('fake spawn failure'), { status: null }); }
           if (going && !--going) held = false;
           if (!held) throw refuse('print', 113);
         } else if (args[0] === 'bootout') {
           if (!held) throw refuse('bootout', 3);
           if (!sticky) { if (slow) going = slow + 1; else held = false; }
         } else {
-          if (refusals > 0) { refusals--; throw refuse('bootstrap', 5); }
+          if (texts.length) { if (loads) held = true; throw Object.assign(new Error(texts.shift()), { status: 5 }); }
           held = lists;
         }
       };
@@ -1257,16 +1534,19 @@ function loginAgent() {
 
     const mute = run(la.install, { mute: true });
     const unlisted = run(la.install, { lists: false });
-    if (mute.r.ok && !unlisted.r.ok && /accepted.*does not list.*next login/.test(unlisted.r.error) && fs.readFileSync(file, 'utf8') === la.plist(base)) {
+    if (mute.r.ok && mute.r.loaded === null && done.r.loaded === true
+      && !unlisted.r.ok && /accepted.*does not list.*next login, unless it is turned off under Login Items in System Settings or with launchctl disable/.test(unlisted.r.error)
+      && fs.readFileSync(file, 'utf8') === la.plist(base)) {
       ok('an accepted bootstrap is a success unless launchd answers that it does not list the agent; then it says so and keeps the plist');
     } else fail('an accepted bootstrap was reported wrong', JSON.stringify({ mute: mute.r, unlisted: unlisted.r }));
 
     fs.writeFileSync(file, 'older settings');
     const stuck = run(la.install, { loaded: true, sticky: true, refusals: 3 });
-    if (!stuck.r.ok && /fake bootstrap failure.*old agent is still running.*next login.*--uninstall.*--install/.test(stuck.r.error)
-      && fs.readFileSync(file, 'utf8') === la.plist(base) && count(stuck.calls, 'bootstrap') === 3 && stuck.waits.filter((w) => w === 200).length === 25) {
-      ok('when the old agent will not leave, install says it runs the old settings, waited 5 s, and keeps the new plist');
-    } else fail('a stuck old agent was reported wrong', JSON.stringify(stuck));
+    if (!stuck.r.ok && /old agent is still running.*did not stop in 25 s.*next login, unless.*Login Items.*launchctl disable.*`reckon archive --install` again/.test(stuck.r.error)
+      && fs.readFileSync(file, 'utf8') === la.plist(base) && count(stuck.calls, 'bootstrap') === 0
+      && stuck.waits.length === 125 && stuck.waits.every((w) => w === 200) && count(stuck.calls, 'print') === 126) {
+      ok('when the old agent will not leave in 25 s, install bootstraps nothing, says it runs the old settings, and keeps the new plist');
+    } else fail('a stuck old agent was reported wrong', JSON.stringify({ r: stuck.r, calls: stuck.calls.length, waits: stuck.waits.length }));
 
     const bad = [run(la.install, { refusals: 3 }), run(la.install, { refusals: 3, mute: true })];
     if (bad.every((b) => !b.r.ok && /fake bootstrap failure.*plist was removed/.test(b.r.error) && count(b.calls, 'bootstrap') === 3) && !fs.existsSync(file)) {
@@ -1276,7 +1556,8 @@ function loginAgent() {
     run(la.install);
     const gone = run(la.uninstall, { loaded: true });
     const empty = run(la.uninstall);
-    if (gone.r.ok && gone.r.removed && !la.installed(home) && same(gone.calls, [OUT, PRINT, PRINT]) && empty.r.ok && empty.r.removed === false) {
+    if (gone.r.ok && gone.r.removed && gone.r.stopped && gone.r.was === true && gone.r.now === false && !la.installed(home)
+      && same(gone.calls, [PRINT, OUT, PRINT]) && empty.r.ok && empty.r.removed === false && empty.r.stopped === false && empty.r.was === false) {
       ok('uninstall boots the agent out and removes the plist; with nothing installed it says so, even when bootout fails');
     } else fail('uninstall is wrong', JSON.stringify({ gone, empty }));
 
@@ -1284,7 +1565,8 @@ function loginAgent() {
     const left = run(la.uninstall, { loaded: true, sticky: true });
     const orphan = run(la.uninstall, { loaded: true, sticky: true });
     const told = (r) => !r.ok && /Nothing starts at the next login.*still has the agent loaded/.test(r.error) && r.error.includes('launchctl bootout gui/501/com.reckon.archive');
-    if (told(left.r) && left.r.removed === true && !la.installed(home) && told(orphan.r) && orphan.r.removed === false && left.waits.length === 25) {
+    if (told(left.r) && left.r.removed === true && left.r.stopped === false && left.r.now === true && !la.installed(home)
+      && told(orphan.r) && orphan.r.removed === false && left.waits.length === 125) {
       ok('an agent launchd will not unload is not called uninstalled: the plist goes, and the command is shown to run');
     } else fail('a stuck uninstall claimed success', JSON.stringify({ left: left.r, orphan: orphan.r }));
 
@@ -1311,9 +1593,79 @@ function loginAgent() {
       ok('status() reads both pinned paths back, and calls a missing Node or an unreadable plist broken');
     } else fail('status() is wrong', JSON.stringify({ none, good, moved, junk }));
 
+    run((o) => la.install({ ...o, node: process.execPath, script: path.join(home, 'no-such-reckon') }));
+    const noScript = look({ loaded: true });
+    if (noScript.broken && noScript.nodeExists && !noScript.scriptExists) ok('status() calls the plist broken when only the reckon script is missing');
+    else fail('a missing script was not noticed', JSON.stringify(noScript));
+
+    const OLD = /old agent|old one/;
+    reset();
+    const late = run(la.install, { loaded: true, slow: 2 });
+    if (late.r.ok && late.r.loaded === true && same(late.waits, [200, 200]) && count(late.calls, 'bootstrap') === 1) {
+      ok('an old agent gone at the third question is waited for, then the new one is bootstrapped');
+    } else fail('a slow old agent was handled wrong', JSON.stringify(late));
+    const blindBefore = run(la.install, { mute: 1 });
+    if (blindBefore.r.ok && blindBefore.r.loaded === true && same(blindBefore.calls, [OUT, PRINT, IN, PRINT]) && !blindBefore.waits.length) {
+      ok('when launchd cannot say whether the old agent left, install goes on to bootstrap');
+    } else fail('an unanswered question stopped the install', JSON.stringify(blindBefore));
+    fs.writeFileSync(file, 'older settings');
+    const maybeOld = run(la.install, { loaded: true, sticky: true, mute: 1, refusals: 1 });
+    if (!maybeOld.r.ok && /fake bootstrap failure.*could not be asked before.*may be the old one.*old settings.*`reckon archive --install` again/.test(maybeOld.r.error)
+      && fs.readFileSync(file, 'utf8') === la.plist(base) && count(maybeOld.calls, 'bootstrap') === 1) {
+      ok('a failed bootstrap with an agent loaded, and no earlier answer, is not a success: it may be the old agent, and the plist stays');
+    } else fail('an agent that may be the old one was reported wrong', JSON.stringify(maybeOld));
+    const anyway = run(la.install, { refusals: 1, loads: true });
+    if (anyway.r.ok && anyway.r.loaded === true && !OLD.test(JSON.stringify(anyway.r)) && count(anyway.calls, 'bootstrap') === 1 && !anyway.waits.length) {
+      ok('a bootstrap that fails but leaves the agent loaded, after the old one was seen gone, is a success');
+    } else fail('a loaded agent was reported as a failure', JSON.stringify(anyway));
+    const three = ['first failure', 'second failure', 'third failure'];
+    const allBad = run(la.install, { refusals: three });
+    const allBadMute = run(la.install, { refusals: three, mute: true });
+    const COMMAND = 'launchctl bootout gui/501/com.reckon.archive';
+    if ([allBad, allBadMute].every((x) => !x.r.ok && /first failure.*plist was removed/.test(x.r.error) && !/second failure|third failure/.test(x.r.error) && !OLD.test(x.r.error))
+      && !allBad.r.error.includes(COMMAND) && allBadMute.r.error.includes(COMMAND) && /could not be asked/.test(allBadMute.r.error) && !fs.existsSync(file)) {
+      ok('three failed bootstraps report the first failure, and when launchd cannot be asked, the command that would stop an agent');
+    } else fail('three failures were reported wrong', JSON.stringify({ allBad: allBad.r, allBadMute: allBadMute.r }));
+
+    run(la.install);
+    const orphanStops = run(la.uninstall, { loaded: true });
+    reset();
+    const noPlist = run(la.uninstall, { loaded: true });
+    if (orphanStops.r.ok && noPlist.r.ok && noPlist.r.removed === false && noPlist.r.stopped === true) ok('uninstall with no plist and the agent loaded stops it, and says nothing was removed');
+    else fail('a loaded agent without a plist was handled wrong', JSON.stringify(noPlist.r));
+
+    if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) ok('(a plist that cannot be removed cannot be made here: skipped)');
+    else {
+      run(la.install);
+      const dir = path.dirname(file);
+      let held, stuckHeld, blind;
+      fs.chmodSync(dir, 0o500);
+      try {
+        held = run(la.uninstall, { loaded: true });
+        stuckHeld = run(la.uninstall, { loaded: true, sticky: true });
+        blind = run(la.uninstall, { mute: true });
+      } finally { fs.chmodSync(dir, 0o755); }
+      const stayed = (r) => !r.ok && r.removed === false && /Could not remove .*The file stayed.*next login.*unless it is turned off under Login Items in System Settings or with launchctl disable/.test(r.error);
+      if (stayed(held.r) && held.r.stopped === true && held.r.was === true && held.r.now === false && /agent was stopped, but it comes back/.test(held.r.error) && !held.r.error.includes(COMMAND)) {
+        ok('a plist that cannot be removed: uninstall says the file stayed, that the agent was stopped and that it comes back');
+      } else fail('an unremovable plist was reported wrong', JSON.stringify(held.r));
+      if (stayed(stuckHeld.r) && stuckHeld.r.stopped === false && stuckHeld.r.now === true && /still has the agent loaded/.test(stuckHeld.r.error) && stuckHeld.r.error.includes(COMMAND) && !/was stopped/.test(stuckHeld.r.error)
+        && stayed(blind.r) && blind.r.now === null && /could not be asked/.test(blind.r.error) && blind.r.error.includes(COMMAND) && !/was stopped/.test(blind.r.error)) {
+        ok('a plist that cannot be removed with the agent loaded, or not asked about: uninstall shows the command that stops it');
+      } else fail('an unremovable plist with a loaded agent was reported wrong', JSON.stringify({ stuckHeld: stuckHeld.r, blind: blind.r }));
+    }
+
     fs.rmSync(path.join(home, 'Library'), { recursive: true });
     fs.rmSync(path.join(home, '.cache'), { recursive: true });
     fs.rmSync(odd2, { recursive: true });
+    const asRoot = [la.install, la.uninstall].map((fn) => { const d = launchd({ loaded: true }); return { r: fn({ ...base, uid: 0, exec: d.exec, sleep: d.sleep }), calls: d.calls }; });
+    const rootAsks = launchd({ loaded: true });
+    const rootLoaded = la.loaded({ uid: 0, exec: rootAsks.exec });
+    const rootStatus = la.status({ home, uid: 0, exec: rootAsks.exec });
+    if (asRoot.every((x) => !x.r.ok && x.r.untouched === true && /your own user, without sudo/.test(x.r.error) && /user who logs in/.test(x.r.error) && !x.calls.length)
+      && rootLoaded === null && rootStatus.loaded === null && !rootAsks.calls.length && !fs.readdirSync(home).length) {
+      ok('as uid 0, install and uninstall refuse and say to run without sudo; nothing is written and launchd is not asked');
+    } else fail('uid 0 was not refused', JSON.stringify({ asRoot, rootLoaded, rootStatus, calls: rootAsks.calls }));
     const noUid = [undefined, null, -1, 1.5, '501'].flatMap((uid) => [la.install, la.uninstall].map((fn) => { const d = launchd(); return { r: fn({ ...base, uid, exec: d.exec, sleep: d.sleep }), calls: d.calls }; }));
     if (noUid.every((x) => !x.r.ok && /no user id/.test(x.r.error) && !x.calls.length) && !fs.readdirSync(home).length) {
       ok('without a whole user id, install and uninstall refuse, write nothing and run nothing');
@@ -1324,20 +1676,24 @@ function loginAgent() {
 
     // The command line, in a child whose child_process is a fake and whose PATH is empty: even a
     // broken refusal could neither reach the real launchctl nor see a real session.
-    const childScript = (argv, { root = ROOT, loaded = false, mute = false, refusals = 0, sticky = false, noPs = false, other = null, exitAfter = 0 } = {}) => `
+    // `grow`: a file the fake session ps appends 1 MB to before it answers, in the middle of a pass.
+    const childScript = (argv, { root = ROOT, loaded = false, mute = false, refusals = 0, sticky = false, noPs = false, other = null, exitAfter = 0, uid = 501, grow = null } = {}) => `
       const cp = require('node:child_process');
       const calls = [];
-      let held = ${loaded}, refusals = ${refusals};
+      let held = ${loaded}, refusals = ${refusals}, mutes = ${mute === true ? 'Infinity' : Number(mute)};
+      // No test waits for the real clock inside launchd's waits or the lock's.
+      Atomics.wait = () => 'timed-out';
+      process.getuid = () => ${uid};
       cp.execFileSync = (c, a) => {
         calls.push([c, ...a].join(' '));
         if (c === 'ps') return ${JSON.stringify(other)};
         const refuse = (status) => { throw Object.assign(new Error('fake launchctl failure'), { status }); };
-        if (a[0] === 'print') { if (${mute}) refuse(null); if (!held) refuse(113); }
+        if (a[0] === 'print') { if (mutes > 0) { mutes--; refuse(null); } if (!held) refuse(113); }
         else if (a[0] === 'bootout') { if (!held) refuse(3); held = ${sticky}; }
         else { if (refusals-- > 0) refuse(5); held = true; }
         return '';
       };
-      cp.execFile = (c, a, o, cb) => { calls.push([c, ...a].join(' ')); process.nextTick(cb, ${noPs} ? new Error('no ps') : null, ${noPs} ? '' : ' 100 1 1 0.0 00:01 Thu Nov 26 10:00:00 2026 ?? node', ''); };
+      cp.execFile = (c, a, o, cb) => { calls.push([c, ...a].join(' ')); if (${!!grow}) require('node:fs').appendFileSync(${JSON.stringify(grow)}, 'y'.repeat(1024 * 1024 + 1)); process.nextTick(cb, ${noPs} ? new Error('no ps') : null, ${noPs} ? '' : ' 100 1 1 0.0 00:01 Thu Nov 26 10:00:00 2026 ?? node', ''); };
       for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
       Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
       process.on('exit', () => process.stdout.write('CALLS ' + JSON.stringify(calls)));
@@ -1369,11 +1725,13 @@ function loginAgent() {
     const script = path.join(ROOT, 'bin', 'reckon');
     if (inst.status === 0 && inst.ran && inst.ran.map((c) => c.split(' ').slice(0, 2).join(' ')).join(',') === 'launchctl bootout,launchctl print,launchctl bootstrap,launchctl print'
       && argsOf(wrote).slice(1).join(' ') === `${script} archive --every 5 --idle 15` && argsOf(wrote)[0] === process.execPath
-      && /--uninstall/.test(inst.out) && /archive\.launchd\.log/.test(inst.out)) ok('`archive --install` loads this reckon with --every 5 --idle 15 and reads no process, so it archives nothing itself');
+      && /--uninstall/.test(inst.out) && /archive\.launchd\.log/.test(inst.out)) ok('`archive --install` loads this reckon with --every 5 --idle 15 and, with no lock file there, reads no process, so it archives nothing itself');
     else fail('`archive --install` did something else', JSON.stringify({ inst, wrote }));
-    if (/starts now: within seconds its first pass archives the Claude Code sessions idle for 15 min or more/.test(inst.out)
+    const FIRST = /The agent's first pass archives the Claude Code sessions idle for 15 min or more\./;
+    const ONE = /Only one archiving loop runs at a time/;
+    if (/launchd loaded the agent\./.test(inst.out) && FIRST.test(inst.out) && ONE.test(inst.out) && !/starts now|within seconds/.test(inst.out)
       && inst.out.includes(`Node:   ${process.execPath}\n`) && inst.out.includes(`reckon: ${script}\n`) && /moves, run `reckon archive --install` again/.test(inst.out)
-      && !/npx/.test(inst.out)) ok('`archive --install` says the first pass archives at once, and names the two pinned paths');
+      && !/npx/.test(inst.out)) ok('`archive --install` says launchd loaded the agent and what its first pass archives, promises no deadline, and names the two pinned paths');
     else fail('`archive --install` does not say what it just started', inst.out);
 
     const said = {
@@ -1391,7 +1749,7 @@ function loginAgent() {
     const want = {
       absent: /Login agent: not installed\. `reckon archive --install`/,
       loaded: /Login agent: installed and loaded.*`reckon archive --uninstall`/,
-      idle: /Login agent: installed, not loaded now\. It should start at the next login; `reckon archive --install` loads it now/,
+      idle: /Login agent: installed, not loaded now\. It should start at the next login, unless it is turned off under Login Items in System Settings or with launchctl disable; `reckon archive --install` loads it now/,
       mute: /Login agent: installed \(.*could not be asked/,
       noPs: /Login agent: installed, not loaded now/,
       moved: /Login agent: broken: \/n\/bin\/node and \/r\/bin\/reckon no longer exist\. Run `reckon archive --install` again/,
@@ -1430,6 +1788,76 @@ function loginAgent() {
     else fail('an install pinned to the npx cache gave no warning', JSON.stringify(warned));
     cli(['--uninstall'], { loaded: true });
 
+    const blindInstall = cli(['--install'], { mute: true });
+    if (blindInstall.status === 0 && /launchd accepted the agent, but could not be asked whether it is loaded\./.test(blindInstall.out) && !/launchd loaded|starts now/.test(blindInstall.out)) {
+      ok('`archive --install` says so when launchd accepted the agent and could not be asked');
+    } else fail('an unanswered install was reported wrong', JSON.stringify(blindInstall));
+
+    // The archiver's lock is held, before and after, by a live pid: this test's own.
+    const lockAt = require('../lib/archiveloop').lockFile(home);
+    fs.mkdirSync(path.dirname(lockAt), { recursive: true });
+    fs.writeFileSync(lockAt, String(process.pid));
+    const beside = cli(['--install'], { other: 'node /x/bin/reckon archive --every 5' });
+    const alone = cli(['--install'], { other: '/usr/sbin/cfprefsd agent' });
+    fs.rmSync(lockAt);
+    const named = `pid ${process.pid}`;
+    if (beside.status === 0 && beside.out.includes(`An archiving loop already runs in ${named}: the agent retries every 5 minutes and starts archiving when that loop stops.`)
+      && !ONE.test(beside.out) && !FIRST.test(beside.out)) ok('`archive --install` beside a running archiver names its pid and says the agent waits for it');
+    else fail('a running archiver was not named', JSON.stringify(beside));
+    if (alone.status === 0 && FIRST.test(alone.out) && ONE.test(alone.out) && !alone.out.includes(named)) ok('`archive --install` with a lock left by another program says what its first pass archives');
+    else fail('a stale lock was taken for a running archiver', JSON.stringify(alone));
+
+    const asRootCli = (() => { fs.rmSync(path.join(home, 'Library'), { recursive: true, force: true }); return ['--install', '--uninstall'].map((a) => cli([a], { uid: 0, loaded: true })); })();
+    if (asRootCli.every((r) => r.status === 1 && /^The login agent belongs to the user who logs in.*without sudo/.test(r.err) && !r.out && r.ran && !r.ran.length) && !fs.existsSync(path.join(home, 'Library'))) {
+      ok('`sudo reckon archive --install` and --uninstall print only the refusal, exit 1 and touch nothing');
+    } else fail('uid 0 on the command line was handled wrong', JSON.stringify(asRootCli));
+
+    // Every row of what a successful uninstall says: the plist there or not, what launchd answered.
+    const put = () => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'a plist'); };
+    const undo = (plist, o) => { reset(); if (plist) put(); return cli(['--uninstall'], o); };
+    const CMD = 'launchctl bootout gui/501/com.reckon.archive';
+    const stopped = /^Removed \S+com\.reckon\.archive\.plist and stopped the agent: the archiver no longer starts at login\.\n$/;
+    const notLoaded = /^Removed \S+com\.reckon\.archive\.plist: the archiver no longer starts at login\. The agent is not loaded\.\n$/;
+    const orphaned = /^There was no plist, but the agent was loaded: it is stopped now\.\n$/;
+    const nothing = /^Not installed\.\n$/;
+    const rows = [
+      ['removed, was loaded', undo(true, { loaded: true }), stopped],
+      ['removed, was not loaded', undo(true), notLoaded],
+      ['removed, first question unanswered', undo(true, { mute: 1 }), notLoaded],
+      ['no plist, was loaded', undo(false, { loaded: true }), orphaned],
+      ['no plist, was not loaded', undo(false), nothing],
+      ['no plist, first question unanswered', undo(false, { mute: 1 }), nothing],
+      ['removed, never answered', undo(true, { mute: true }), /^Removed \S+: the archiver no longer starts at login\. Also, launchd could not be asked whether the agent is loaded now\. If it is, this stops it:\n    launchctl bootout gui\/501\/com\.reckon\.archive\n$/],
+      ['no plist, never answered', undo(false, { mute: true }), /^There is no plist, and launchd could not be asked whether the agent is loaded now\. If it is, this stops it:\n    launchctl bootout gui\/501\/com\.reckon\.archive\n$/],
+    ];
+    const misrows = rows.filter(([, r, re]) => !(r.status === 0 && re.test(r.out) && !r.err));
+    if (!misrows.length) ok(`\`archive --uninstall\` says what it removed and what launchd answered, in all ${rows.length} cases`);
+    else fail('`archive --uninstall` reported something else', JSON.stringify(misrows));
+
+    const prefix = (r, p) => r.status === 1 && r.err.startsWith(`${p} `) && !r.out;
+    const orphanStuck = undo(false, { loaded: true, sticky: true });
+    if (prefix(orphanStuck, 'Not uninstalled.') && orphanStuck.err.includes(CMD)) ok('an agent without a plist that launchd keeps is "Not uninstalled."');
+    else fail('a stuck orphan was reported wrong', JSON.stringify(orphanStuck));
+    if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) ok('(a plist that cannot be removed cannot be made here: skipped)');
+    else {
+      reset(); put();
+      const dir = path.dirname(file);
+      let kept;
+      fs.chmodSync(dir, 0o500);
+      try {
+        kept = {
+          idle: cli(['--uninstall']),
+          stuck: cli(['--uninstall'], { loaded: true, sticky: true }),
+          stopped: cli(['--uninstall'], { loaded: true }),
+          unknown: cli(['--uninstall'], { mute: 1 }),
+        };
+      } finally { fs.chmodSync(dir, 0o755); }
+      if (prefix(kept.idle, 'Not uninstalled.') && prefix(kept.stuck, 'Not uninstalled.') && prefix(kept.stopped, 'The uninstall did not finish.') && prefix(kept.unknown, 'The uninstall did not finish.')) {
+        ok('a plist that stays is "Not uninstalled." only when the agent was not stopped either; otherwise the uninstall did not finish');
+      } else fail('a failed uninstall got the wrong first words', JSON.stringify(kept));
+    }
+    reset();
+
     // The loop: the "archiving" line is printed only when the lock was taken.
     const lock = require('../lib/archiveloop').lockFile(home);
     fs.mkdirSync(path.dirname(lock), { recursive: true });
@@ -1464,6 +1892,22 @@ function loginAgent() {
     if (cut.status === 0 && !cut.kept && cut.said && cut.size < 2000 && [small, byHand, foreign, locked].every((r) => r.status === 0 && r.kept && r.said)) {
       ok('only the login agent empties its log, past 1 MB and before it prints; a log it cannot cut stops nothing');
     } else fail('the agent log is handled wrong', JSON.stringify({ cut, small, byHand, foreign, locked }));
+
+    // The log grows past 1 MB during the first pass of `--every`, after the cut made at start.
+    const during = (xpc) => {
+      fs.rmSync(logFile, { force: true });
+      fs.rmSync(require('../lib/archiveloop').lockFile(home), { force: true });
+      fs.writeFileSync(logFile, '');
+      const fd = fs.openSync(logFile, 'a');
+      const r = spawnSync(process.execPath, ['-e', childScript(['--every', '5'], { grow: logFile, exitAfter: 1500 })], { timeout: 30000, stdio: ['ignore', fd, fd], env: childEnv(xpc ? { XPC_SERVICE_NAME: xpc } : {}) });
+      fs.closeSync(fd);
+      const after = fs.readFileSync(logFile, 'utf8');
+      return { status: r.status, size: after.length, grew: after.includes('yyyy'), tail: after.slice(-300) };
+    };
+    const agentPass = during('com.reckon.archive'), handPass = during(null);
+    if (agentPass.status === 0 && !agentPass.grew && agentPass.size < MB && handPass.status === 0 && handPass.grew && handPass.size > MB) {
+      ok('the login agent also empties its log after a pass; a run by hand leaves it');
+    } else fail('the log is not cut after a pass', JSON.stringify({ agentPass, handPass }));
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 }
 
@@ -4527,6 +4971,8 @@ async function phase4() {
   await step('actions', async () => { await actions(); });
   await step('archive', async () => { await archiveSessions(); });
   await step('archive lock', async () => { await archiveLock(); });
+  await step('archive loop passes', async () => { await archiveLoopPasses(); });
+  await step('archive lock race', async () => { await archiveLockRace(); });
   await step('login agent', async () => { loginAgent(); });
   await step('memory plan', async () => { await memoryPlan(); });
   await step('phase 4', async () => { await phase4(); });
