@@ -36,9 +36,11 @@ no accounts, no API keys, and no server it talks to except itself.
   writes outside that folder.
 - Writes command **text** to the screen for you to read and run yourself — DNS changes
   and `/etc/hosts` blocklist entries included. It does not run those commands.
-- Runs a command, or removes a file, itself in exactly one case: you clicked **Do** on a row,
-  read the preview, clicked Confirm and let a five-second countdown finish. What runs comes from
-  a fixed table in `lib/act.js` and never needs `sudo`:
+- Changes your machine (runs a command that changes it, or removes a file outside
+  `~/.cache/reckon/`) in three cases. The commands it runs otherwise are there to measure, to show
+  a banner, a window or the pet, or to open what you clicked. The first case: you clicked **Do** on
+  a row, read the preview, clicked Confirm and let a five-second countdown finish. What runs comes
+  from a fixed table in `lib/act.js` and never needs `sudo`:
   - memory: quit an app, stop processes, shut simulators down, quit an idle Docker Desktop,
     end an idle AI session (`kill -TERM` of one `claude` process), stop orphaned MCP or tool
     servers (`kill -TERM` of the group), unload a model from Ollama (`ollama stop <model>`);
@@ -55,6 +57,17 @@ no accounts, no API keys, and no server it talks to except itself.
   That file stays on your machine like everything else here. Moving to the Trash and emptying it
   go through Finder when `/usr/bin/trash` is missing, so macOS may ask once whether the app that
   runs reckon may control Finder.
+- The second case needs no click: the session archiver. `reckon archive --run` and `--every <min>`,
+  `reckon watch --pet` (unless `--no-archive`) and the login agent below end (`kill -TERM`) the
+  Claude Code sessions idle for 15 minutes or more (`--idle` changes that, 5 at least). The
+  conversation stays on disk. Each stop goes to `actions.log` with the command that resumes it.
+- The third case: `reckon archive --install` and `--uninstall` (macOS), typed by you. The first
+  writes `~/Library/LaunchAgents/com.reckon.archive.plist`, the one file reckon writes outside its
+  cache folder besides `./reckon-report.txt` from `reckon report`, and the second removes it. They
+  run `launchctl bootout` and, to install, `launchctl bootstrap`, on that label only, and neither is
+  recorded in `actions.log`. While the agent is installed, launchd starts the archiver at every
+  login, as a background process. `launchctl print` on the same label, which only reads, tells
+  `--install`, `--uninstall` and the `reckon archive` report whether it is loaded.
 - For the Docker advice card on the Memory tab, and only while Docker Desktop's VM is running, reads
   one more file of yours, read-only: Docker Desktop's own settings, `~/Library/Group Containers/group.com.docker/settings-store.json`
   (or, when that has no limit, `settings.json` in the same folder). It takes one value from it, the VM's

@@ -20,11 +20,12 @@ It deletes nothing a person did not click, and you may not delete anything.
   run it.
 - Every recommendation carries its `proof` and what the user would `lose` if it were wrong.
   "Cannot judge" is an answer, not an invitation to guess.
-- reckon writes only inside `~/.cache/reckon/`, plus `./reckon-report.txt` from `reckon report`.
-  Do not write anywhere else on the user's machine.
+- reckon writes only inside `~/.cache/reckon/`, plus `./reckon-report.txt` from `reckon report`
+  and, from a typed `reckon archive --install`, `~/Library/LaunchAgents/com.reckon.archive.plist`
+  (`--uninstall` removes it). Do not write anywhere else on the user's machine.
 - `reckon watch` in continuous mode fires macOS notifications, `--corner` opens a browser window,
-  and `--pet` compiles a Swift file and shows a window above every window. Ask first for each.
-  Prefer `--once`.
+  and `--pet` compiles a Swift file, shows a window above every window and turns on the session
+  archiver (unless `--no-archive`). Ask first for each. Prefer `--once`.
 - Never start the speed test (`POST /api/network/speed`) or touch the blocklist routes.
 - Zero dependencies. Everything in English. Do not edit `web/pet.js` or `native/pet.swift`: the two draw the same lantern and `bin/check.js` holds them together.
 - No push and no `npm publish` unless the owner says so.

@@ -51,6 +51,11 @@ write outside that folder — including `/etc/hosts`, DNS settings, or anything 
 user's home directory — it produces the shell command as text and stops there, the same
 way the DNS tab and the blocklist already do.
 
+Besides `./reckon-report.txt` from `reckon report`, the only exception is
+`~/Library/LaunchAgents/com.reckon.archive.plist`, which a person gets by typing
+`reckon archive --install` and removes with `--uninstall` (`lib/loginagent.js`). A new exception is
+the repository owner's decision, not a pull request's.
+
 ## 2. Zero dependencies
 
 `package.json` has an empty `dependencies` object, and it stays that way. No npm package,

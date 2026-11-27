@@ -26,7 +26,7 @@ Every item carries three things, always: **how much it frees**, **the proof of t
 
 ### It deletes only with one click
 
-Not a safety toggle, a design constraint. reckon's own files go only inside `~/.cache/reckon/`. It reads your machine, works out what it thinks, and shows you the proof. Anything that changes your machine (sudo, DNS and `/etc/hosts` among it) is handed to you as a command to run yourself.
+Not a safety toggle, a design constraint. reckon's own files go inside `~/.cache/reckon/`; outside it, it writes two, each only on a command you type: `./reckon-report.txt` (`reckon report`) and `~/Library/LaunchAgents/com.reckon.archive.plist` (`reckon archive --install`; `--uninstall` removes it). It reads your machine, works out what it thinks, and shows you the proof. Anything that changes your machine (sudo, DNS and `/etc/hosts` among it) is handed to you as a command to run yourself.
 
 The one way reckon acts, decided on 2026-10-07: **reckon never does anything you did not click, and never anything outside its table of actions.** On the Memory and Pressure tabs a row it is sure enough about (`high` or `medium`) gets a **Do** button that can quit an app gracefully (it asks to save first), stop orphaned processes, shut iOS simulators down, quit a Docker VM with no container running, end an idle AI session, stop orphaned MCP or tool servers, or unload a model Ollama keeps in memory (table below). The page sends only the row's id; the server measures the target again, shows a preview with the proof and what you lose, waits for your Confirm and five seconds you can cancel, runs the fixed command with no shell and no sudo, and shows memory before and after. Each one is logged in `~/.cache/reckon/actions.log`.
 
@@ -65,7 +65,7 @@ That rule is why the interesting work is in the *judgement*, not in the deleting
 
 A panel that runs all the time spends the memory it is measuring. So the footer shows, always, how much RAM and CPU `reckon` itself is using and how that compares to what it found. In the Overview above: 94.8 MB of RAM (0.58% of the machine) and 4.8% CPU, pointing at 9.95 GB. If that ever inverts, the footer says so instead of hiding it.
 
-The architecture follows from that. No framework, no bundler, **no dependencies at all**. Collection happens on demand: between your clicks the process sits at 0% CPU. There is no background daemon and no telemetry; nothing leaves the machine. The one thing that watches is `reckon watch`, below, and it never starts unless you run it.
+The architecture follows from that. No framework, no bundler, **no dependencies at all**. Collection happens on demand: between your clicks the process sits at 0% CPU. There is no telemetry; nothing leaves the machine. `reckon watch`, below, never starts unless you run it. A background process that starts by itself exists only after `reckon archive --install` (macOS): launchd starts it at every login, and it [archives idle Claude Code sessions](#archiving-idle-claude-code-sessions-if-you-ask).
 
 ## Who it is for
 
@@ -429,10 +429,17 @@ surface. Nothing else needs to change.
 
 The one rule: **nothing in this repository may delete, move or overwrite anything outside
 `~/.cache/reckon/`, and nothing may change the machine except an action in the fixed table in
-`lib/act.js`, started by a click.** Files are removed only by `safeRemove()` in that file, which
-`bin/check.js` tests against planted bad paths first. A pull request that runs a state-changing command anywhere
-else, adds an action without its proof, what you lose and a preview, or adds one that needs
-`sudo`, will be declined. `bin/check.js` refuses all three.
+`lib/act.js`, started by a click** (or, for ending an idle Claude Code session, by the
+[archiver](#archiving-idle-claude-code-sessions-if-you-ask) a person turned on). Besides
+`./reckon-report.txt` from `reckon report`, the one exception is the login agent:
+`reckon archive --install` writes `~/Library/LaunchAgents/com.reckon.archive.plist`, `--uninstall`
+removes it, and `lib/loginagent.js` is the only file that runs a `launchctl` command that changes
+anything, on that one label. Apart from that plist, reckon's own code removes files outside the cache
+folder only through `safeRemove()` in `lib/act.js`, which `bin/check.js` tests against planted bad
+paths first; the other disk actions hand the removal to the tool that owns the files, or move them to
+the Trash. A pull request that runs a state-changing command anywhere else, adds an action without its
+proof, what you lose and a preview, or adds one that needs `sudo`, will be declined. `bin/check.js`
+refuses all three.
 
 `node bin/check.js` has to pass. CI runs it on Linux with Node 18, 20 and 22, and on macOS 15 with
 Node 22, where it also compiles `native/pet.swift` and compares its drawing numbers with the browser

@@ -36,7 +36,7 @@ Continuous watching, quietly (state file and log only):
 node bin/reckon watch --no-notify
 ```
 
-Ask the user before the continuous mode, and say what it costs: about 50 MB and one cheap reading every 30 seconds. Never add `--corner` or `--pet` on your own. `--corner` opens a browser window on `127.0.0.1:4128` when things turn bad. `--pet` compiles one Swift file on this machine (the first time) and shows a small window above every window, full-screen apps included. The native banner is a macOS notification, and the watcher has not been tested on Windows.
+Ask the user before the continuous mode, and say what it costs: about 50 MB and one cheap reading every 30 seconds. Never add `--corner` or `--pet` on your own. `--corner` opens a browser window on `127.0.0.1:4128` when things turn bad. `--pet` compiles one Swift file on this machine (the first time), shows a small window above every window, full-screen apps included, and turns on the session archiver by default, which stops (SIGTERM) Claude Code sessions idle for 15 minutes or more; `--no-archive` leaves it off. The native banner is a macOS notification, and the watcher has not been tested on Windows.
 
 ## Read the result
 

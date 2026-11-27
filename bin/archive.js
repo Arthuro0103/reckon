@@ -12,7 +12,9 @@
 // This process archives nothing unless --run or --every is given without --install. Writes only
 // ~/.cache/reckon/actions.log (through lib/actlog.js), while --every runs ~/.cache/reckon/archive.pid
 // (lib/archiveloop.js) and, with --install, the plist in ~/Library/LaunchAgents/ and the folder of
-// its log in ~/.cache/reckon/ (lib/loginagent.js).
+// its log in ~/.cache/reckon/ (lib/loginagent.js). Run as the login agent, it empties that log,
+// ~/.cache/reckon/archive.launchd.log, once it passes 1 MB.
+const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const act = require('../lib/act');
@@ -30,6 +32,7 @@ reckon archive --uninstall     remove that login agent
 
 function parse(argv) {
   const o = { run: false, every: null, list: false, install: false, uninstall: false, idleS: archive.DEFAULT_IDLE_S };
+  let idle = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--run') o.run = true;
@@ -44,6 +47,7 @@ function parse(argv) {
       const s = archive.parseIdle(argv[++i]);
       if (s == null) return { error: `--idle takes minutes, ${archive.IDLE_FLOOR_S / 60} at least.` };
       o.idleS = s;
+      idle = true;
     } else if (a === '-h' || a === '--help') o.help = true;
     else return { error: `Unknown option: ${a}` };
   }
@@ -51,7 +55,7 @@ function parse(argv) {
     if (o.run || o.list || o.uninstall) return { error: '--install takes only --every and --idle: not --run, --list or --uninstall.' };
     if (o.every == null) o.every = 5;
   } else if (o.uninstall) {
-    if (o.run || o.list || o.every != null) return { error: '--uninstall goes alone: not with --run, --every or --list.' };
+    if (o.run || o.list || o.every != null || idle) return { error: '--uninstall goes alone: not with --run, --every, --idle or --list.' };
   } else if (o.every != null) o.run = true;
   return o;
 }
@@ -93,31 +97,71 @@ function list() {
   }
 }
 
+const uid = () => process.getuid && process.getuid();
+
 function install(o) {
   const node = process.execPath, script = path.resolve(__dirname, 'reckon');
   const job = { node, script, everyMin: o.every, idleMin: o.idleS / 60 };
-  const r = loginagent.install({ ...job, home, uid: process.getuid && process.getuid() });
-  if (!r.ok) { console.error(`Not installed. ${r.error}`); process.exitCode = 1; return; }
+  const r = loginagent.install({ ...job, home, uid: uid() });
+  if (!r.ok) {
+    // Some failures leave the plist in place, and then "not installed" would be false.
+    console.error(`${loginagent.installed(home) ? 'The install did not finish.' : 'Not installed.'} ${r.error}`);
+    process.exitCode = 1; return;
+  }
   console.log(`Installed ${short(r.plist)}`);
   console.log(`At every login it runs:\n    ${loginagent.programArgs(job).join(' ')}`);
-  console.log('launchd starts it now too. Only one archiving loop runs at a time: while another one does, this one retries every 5 minutes.');
+  console.log(`The agent starts now: within seconds its first pass archives the Claude Code sessions idle for ${job.idleMin} min or more.`);
+  console.log('Only one archiving loop runs at a time: while another one does, this one retries every 5 minutes.');
+  console.log(`Pinned in the plist:\n    Node:   ${node}\n    reckon: ${script}`);
+  console.log('If either one moves, run `reckon archive --install` again.');
+  if (script.includes('/_npx/')) console.log('Warning: this reckon runs from the npx cache (/_npx/), which can be deleted at any time. Install reckon in a folder that stays, then run --install from there.');
   console.log(`Log: ${short(loginagent.logPath(home))}`);
   console.log('`reckon archive --uninstall` removes it.');
 }
 
 function uninstall() {
-  const r = loginagent.uninstall({ home, uid: process.getuid && process.getuid() });
-  if (!r.ok) { console.error(`Not uninstalled. ${r.error}`); process.exitCode = 1; return; }
+  const r = loginagent.uninstall({ home, uid: uid() });
+  if (!r.ok) {
+    console.error(`${r.removed ? 'The uninstall did not finish.' : 'Not uninstalled.'} ${r.error}`);
+    process.exitCode = 1; return;
+  }
   console.log(r.removed ? `Removed ${short(loginagent.plistPath(home))}: the archiver no longer starts at login.` : 'Not installed.');
 }
 
+// What was measured: the plist, the two paths pinned in it, and what launchd answers.
+function loginSays(s) {
+  const unasked = 'launchd could not be asked whether it is loaded';
+  if (!s.plist) {
+    if (s.loaded) return 'loaded without its plist: it runs until you log out. `reckon archive --uninstall` stops it.';
+    const how = '`reckon archive --install` makes the archiver start at login.';
+    return s.loaded === false ? `not installed. ${how}` : `no plist, and ${unasked}. ${how}`;
+  }
+  if (s.broken) {
+    const gone = [!s.nodeExists && s.node, !s.scriptExists && s.script].filter(Boolean);
+    const what = !s.node || !s.script ? `${short(s.file)} cannot be read as reckon's plist` : `${gone.join(' and ')} no longer ${gone.length > 1 ? 'exist' : 'exists'}`;
+    return `broken: ${what}. Run \`reckon archive --install\` again.${s.loaded == null ? ` Also, ${unasked}.` : ''}`;
+  }
+  if (s.loaded) return 'installed and loaded: the archiver starts at login. `reckon archive --uninstall` removes it.';
+  if (s.loaded === false) return 'installed, not loaded now. It should start at the next login; `reckon archive --install` loads it now.';
+  return `installed (the plist is there, and so are the two paths in it), but ${unasked}.`;
+}
+
 function loginLine() {
-  console.log(loginagent.installed(home)
-    ? 'Login agent: installed, the archiver starts at login. `reckon archive --uninstall` removes it.'
-    : 'Login agent: not installed. `reckon archive --install` makes the archiver start at login.');
+  console.log(`Login agent: ${loginSays(loginagent.status({ home, uid: uid() }))}`);
+}
+
+// launchd appends to the agent's log for as long as the agent is installed.
+const LOG_CAP = 1024 * 1024;
+function capLog() {
+  if (process.env.XPC_SERVICE_NAME !== loginagent.LABEL) return;
+  try {
+    const file = loginagent.logPath(home);
+    if (fs.statSync(file).size > LOG_CAP) fs.truncateSync(file, 0);
+  } catch { /* the log stays as it is */ }
 }
 
 async function main(argv) {
+  capLog();
   const o = parse(argv);
   if (o.error) { console.error(`${o.error}\n\n${HELP}`); process.exitCode = 2; return; }
   if (o.help) { console.log(HELP); return; }
@@ -126,17 +170,21 @@ async function main(argv) {
   if (o.uninstall) { uninstall(); return; }
   if (o.list) { list(); return; }
   if (!o.every) {
-    const r = await act.archiveIdle({ idleS: o.idleS, run: o.run });
-    if (!r.ok) { console.error(r.refused); process.exitCode = 1; return; }
-    report(r); results(r);
-    if (!o.run && process.platform === 'darwin') loginLine();
+    try {
+      const r = await act.archiveIdle({ idleS: o.idleS, run: o.run });
+      if (!r.ok) { console.error(r.refused); process.exitCode = 1; return; }
+      report(r); results(r);
+    } finally {
+      // The report ends with it, even when the sessions could not be listed.
+      if (!o.run && process.platform === 'darwin') loginLine();
+    }
     return;
   }
-  console.log(`[${stamp()}] archiving Claude Code sessions idle ${o.idleS / 60} min or more, every ${o.every} min. ctrl+c stops.`);
   const loop = require('../lib/archiveloop').start({ act, idleS: o.idleS, everyMs: o.every * 60000,
     onResult: (r) => (r.ok ? results(r) : console.log(`[${stamp()}] ${r.refused}`)),
     onNote: (t) => console.log(`[${stamp()}] ${t}`) });
   if (loop.error) { console.error(`Not started: ${loop.error}.`); process.exitCode = 1; return; }
+  console.log(`[${stamp()}] archiving Claude Code sessions idle ${o.idleS / 60} min or more, every ${o.every} min. ctrl+c stops.`);
   // A stop in the middle of a pass waits for it: a session already signalled still gets its log line.
   let stopping = false;
   const stop = async () => { if (stopping) return; stopping = true; await loop.stop(); process.exit(0); };

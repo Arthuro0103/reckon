@@ -390,19 +390,25 @@ function safety() {
   let dirty = 0;
   for (const f of files) {
     if (f === 'lib/act.js') continue;
-    // One more exception, for one thing only (owner, 2026-11-27): lib/loginagent.js loads and
-    // unloads reckon's own login agent. What it may run is pinned right below.
+    // One more exception, for one thing only (owner, 2026-11-27): lib/loginagent.js loads,
+    // unloads and asks about reckon's own login agent. What it may run is pinned right below.
     const why = stateChangingIn(read(f)).filter((w) => !(f === 'lib/loginagent.js' && w === 'changes a launchd job'));
     if (why.length) { fail(`${f} ${why.join(', ')} — only lib/act.js may, from its table`); dirty++; }
   }
   if (!dirty) ok(`no file but lib/act.js runs a command that changes the machine, and lib/loginagent.js only its launchd job (${files.length - 1} files read)`);
   const agent = read('lib/loginagent.js');
   const named = (agent.match(/['"`](?:\/bin\/)?launchctl['"`]/g) || []).length;
-  const pinned = (agent.match(/exec\('launchctl', \['(?:bootout', `gui\/\$\{uid\}\/\$\{LABEL\}`|bootstrap', `gui\/\$\{uid\}`, file)\]\)/g) || []).length;
+  const pinned = (agent.match(/exec\('launchctl', \['(?:(?:bootout|print)', `gui\/\$\{uid\}\/\$\{LABEL\}`|bootstrap', `gui\/\$\{uid\}`, file)\]\)/g) || []).length;
   const runs = (agent.match(/\bexec(?:File|FileSync|Sync)?\(|\bspawn(?:Sync)?\(/g) || []).length;
-  // defaultExec is the one other call: it runs what the three pinned calls hand it.
-  if (named === 3 && pinned === 3 && runs === 4) ok('lib/loginagent.js runs only launchctl bootout and bootstrap, on its own label');
-  else fail('lib/loginagent.js runs something other than bootout and bootstrap of its own label', JSON.stringify({ named, pinned, runs }));
+  // defaultExec is the one other call: it runs what the four pinned calls hand it.
+  if (named === 4 && pinned === 4 && runs === 5) ok('lib/loginagent.js runs only launchctl bootout, bootstrap and print, on its own label');
+  else fail('lib/loginagent.js runs something other than bootout, bootstrap and print of its own label', JSON.stringify({ named, pinned, runs }));
+  // The archiver's loop runs one thing, to read the command line behind the pid in its lock.
+  const loopSrc = read('lib/archiveloop.js');
+  const reads = (loopSrc.match(/execFileSync\('ps', \['-ww', '-o', 'command=', '-p', String\(pid\)\]/g) || []).length;
+  const calls = (loopSrc.match(/\b(?:run|sh|exec|execFile|execFileSync|execSync|spawn|spawnSync|fork)\(/g) || []).length;
+  if (reads === 1 && calls === 1) ok('lib/archiveloop.js runs one command, a read-only ps of one pid');
+  else fail('lib/archiveloop.js runs something other than a read-only ps', JSON.stringify({ reads, calls }));
   const users = files.filter((f) => /require\([^)]*loginagent/.test(read(f)));
   if (users.join(',') === 'bin/archive.js') ok('only `reckon archive` can reach the login agent: the panel and the watcher cannot');
   else fail('something else reaches the login agent', users.join(', '));
@@ -1106,6 +1112,64 @@ async function archiveSessions() {
   else fail('an idle threshold under 5 minutes was accepted');
 }
 
+// A lock file left by a forced restart: its pid holds the lock only while that process can be a
+// reckon archiver. The pid written is a live one (this process's parent); commandOf is a fake,
+// except in the last two cases, which ask the real ps about a child of this test.
+async function archiveLock() {
+  const os = require('node:os');
+  const { spawn } = require('node:child_process');
+  const loopMod = require('../lib/archiveloop');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-lock-check-'));
+  const file = loopMod.lockFile(home);
+  const kids = [];
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const take = (pid, opts) => {
+      fs.writeFileSync(file, String(pid));
+      const r = loopMod.takeLock(home, opts);
+      const holder = fs.readFileSync(file, 'utf8');
+      if (r.ok) r.release();
+      return { ok: !!r.ok, pid: r.pid, holder };
+    };
+    const taken = (x) => x.ok && x.holder === String(process.pid);
+    const refused = (x, pid) => !x.ok && x.pid === pid && x.holder === String(pid);
+    const cases = [
+      ['/usr/sbin/cfprefsd agent', true],
+      ['node /x/reckon/bin/reckon archive --every 5', false],
+      ['node /x/reckon/bin/reckon watch --pet', false],
+      ['node /x/reckon/bin/check.js', true],
+      [null, false],
+    ];
+    const wrong = cases.map(([line, free]) => ({ line, free, got: take(process.ppid, { commandOf: () => line }) }))
+      .filter((c) => !(c.free ? taken(c.got) : refused(c.got, process.ppid)));
+    if (!wrong.length) ok('a live pid holds the archiver lock only when its command line is `reckon archive` or `reckon watch`, or cannot be read');
+    else fail('the archiver lock judged a pid wrong', JSON.stringify(wrong));
+    let asked = 0;
+    const own = take(process.pid, { commandOf: () => { asked++; return '/usr/sbin/cfprefsd agent'; } });
+    if (refused(own, process.pid) && asked === 0) ok('a lock holding this very pid is busy, and nobody is asked about it');
+    else fail('the lock of this process was judged by its command line', JSON.stringify({ own, asked }));
+
+    fs.writeFileSync(file, String(process.ppid));
+    const act = { archiveIdle: async () => ({ ok: true, results: [] }) };
+    const held = loopMod.start({ act, home, commandOf: () => 'node /x/bin/reckon archive --every 5' });
+    if (held.pid === process.ppid && /already runs/.test(held.error || '')) ok('start() passes commandOf on and answers at once');
+    else { fail('start() ignored commandOf', JSON.stringify(held)); if (held.stop) await held.stop(); }
+
+    if (process.platform === 'win32') return;
+    // A path longer than a terminal line: ps must not cut it before `archive`.
+    const child = (...args) => { const k = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', ...args], { stdio: 'ignore' }); kids.push(k); return k; };
+    const archiver = child(`/tmp/${'long-folder/'.repeat(20)}bin/reckon`, 'archive', '--every', '5');
+    const stranger = child('/tmp/reckon/bin/check.js');
+    await new Promise((r) => setTimeout(r, 200));
+    const real = [take(archiver.pid), take(stranger.pid)];
+    if (refused(real[0], archiver.pid) && taken(real[1])) ok('read with the real ps: a long `reckon archive` line holds the lock, another process does not');
+    else fail('the real command line was judged wrong', JSON.stringify(real));
+  } finally {
+    for (const k of kids) k.kill();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
 // The login agent (owner, 2026-11-27). HOME is a temporary folder and launchctl is a fake that
 // records its argv: nothing here loads a job or writes in the real home.
 function loginAgent() {
@@ -1130,84 +1194,276 @@ function loginAgent() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-login-check-'));
   try {
     const file = la.plistPath(home);
-    const calls = [];
-    const fake = (failOn) => (cmd, args) => {
-      calls.push([cmd, ...args, fs.existsSync(file)]);
-      if (args[0] === failOn) throw new Error(`fake ${failOn} failure`);
+    const PRINT = ['launchctl', 'print', 'gui/501/com.reckon.archive'];
+    const OUT = ['launchctl', 'bootout', 'gui/501/com.reckon.archive'];
+    const IN = ['launchctl', 'bootstrap', 'gui/501', file];
+    // A launchd that remembers what it holds. `refusals`: bootstraps that fail first. `sticky`:
+    // bootout changes nothing. `slow`: questions still answered "loaded" after a bootout.
+    const launchd = ({ loaded = false, refusals = 0, sticky = false, lists = true, mute = false, slow = 0 } = {}) => {
+      const calls = [], waits = [], onDisk = [];
+      let held = loaded, going = 0;
+      const refuse = (what, status) => Object.assign(new Error(`fake ${what} failure`), { status });
+      const exec = (cmd, args) => {
+        calls.push([cmd, ...args]);
+        onDisk.push(fs.existsSync(file));
+        if (args[0] === 'print') {
+          if (mute) throw Object.assign(new Error('fake spawn failure'), { status: null });
+          if (going && !--going) held = false;
+          if (!held) throw refuse('print', 113);
+        } else if (args[0] === 'bootout') {
+          if (!held) throw refuse('bootout', 3);
+          if (!sticky) { if (slow) going = slow + 1; else held = false; }
+        } else {
+          if (refusals > 0) { refusals--; throw refuse('bootstrap', 5); }
+          held = lists;
+        }
+      };
+      return { exec, sleep: (ms) => waits.push(ms), calls, waits, onDisk };
     };
     const base = { ...job, home, uid: 501, platform: 'darwin' };
-    const expected = JSON.stringify([['launchctl', 'bootout', 'gui/501/com.reckon.archive', true], ['launchctl', 'bootstrap', 'gui/501', file, true]]);
+    const run = (fn, o) => { const d = launchd(o); return { r: fn({ ...base, exec: d.exec, sleep: d.sleep }), ...d }; };
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const count = (list, what) => list.filter((c) => c[1] === what).length;
+    const reset = () => fs.rmSync(file, { force: true });
 
-    const done = la.install({ ...base, exec: fake() });
-    if (done.ok && done.plist === file && file === path.join(home, 'Library', 'LaunchAgents', 'com.reckon.archive.plist') && la.installed(home)
-      && fs.readFileSync(file, 'utf8') === la.plist(base) && fs.existsSync(path.dirname(la.logPath(home))) && JSON.stringify(calls) === expected) {
-      ok('install writes the plist, then runs bootout and bootstrap on gui/<uid>');
-    } else fail('install did not write the plist and load it', JSON.stringify({ done, calls }));
+    const done = run(la.install);
+    if (done.r.ok && done.r.plist === file && file === path.join(home, 'Library', 'LaunchAgents', 'com.reckon.archive.plist') && la.installed(home)
+      && fs.readFileSync(file, 'utf8') === la.plist(base) && fs.existsSync(path.dirname(la.logPath(home)))
+      && same(done.calls, [OUT, PRINT, IN, PRINT]) && done.onDisk.every(Boolean) && !done.waits.length) {
+      ok('install writes the plist, boots the old agent out, asks, bootstraps and asks again, with exactly those arguments');
+    } else fail('install did not write the plist and load it', JSON.stringify(done));
 
-    calls.length = 0;
-    const gone = la.uninstall({ ...base, exec: fake() });
-    const unload = JSON.stringify(calls);
-    const again = la.uninstall({ ...base, exec: fake('bootout') });
-    if (gone.ok && gone.removed && !la.installed(home) && unload === JSON.stringify([['launchctl', 'bootout', 'gui/501/com.reckon.archive', true]])
-      && again.ok && again.removed === false) ok('uninstall boots the agent out and removes the plist; with nothing installed it says so, even when bootout fails');
-    else fail('uninstall is wrong', JSON.stringify({ gone, again, calls }));
+    const modes = [];
+    const mode = () => fs.statSync(file).mode & 0o777;
+    modes.push(mode());
+    fs.chmodSync(file, 0o666);
+    run(la.install, { loaded: true });
+    modes.push(mode());
+    reset();
+    const mask = process.umask(0o077);
+    try { run(la.install); modes.push(mode()); } finally { process.umask(mask); }
+    if (process.platform === 'win32' || modes.every((m) => m === 0o644)) ok('the plist is mode 644: new, over a 666 file, and under a 077 umask');
+    else fail('the plist has the wrong mode', modes.map((m) => m.toString(8)).join(' '));
 
-    calls.length = 0;
-    const fresh = la.install({ ...base, exec: fake('bootout') });
-    if (fresh.ok && la.installed(home) && calls.length === 2) ok('install succeeds when there was no older agent to boot out');
-    else fail('a failing bootout stopped the install', JSON.stringify(fresh));
+    const slow = run(la.install, { loaded: true, slow: 3 });
+    if (slow.r.ok && same(slow.waits, [200, 200, 200]) && same(slow.calls.slice(-2), [IN, PRINT]) && count(slow.calls, 'bootstrap') === 1) {
+      ok('install waits until launchd has let go of the old agent before it bootstraps');
+    } else fail('install did not wait for the bootout', JSON.stringify(slow));
 
-    fs.rmSync(file);
-    const bad = la.install({ ...base, exec: fake('bootstrap') });
-    if (!bad.ok && /fake bootstrap failure/.test(bad.error) && !fs.existsSync(file)) ok('a failed bootstrap is reported and leaves no plist to start at the next login');
-    else fail('a failed bootstrap left a plist or claimed success', JSON.stringify(bad));
+    const third = run(la.install, { refusals: 2 });
+    if (third.r.ok && fs.existsSync(file) && count(third.calls, 'bootstrap') === 3 && same(third.waits, [1000, 1000])) {
+      ok('a bootstrap that fails twice and passes the third time is a success, 1 s between tries');
+    } else fail('the bootstrap retries are wrong', JSON.stringify(third));
+
+    const mute = run(la.install, { mute: true });
+    const unlisted = run(la.install, { lists: false });
+    if (mute.r.ok && !unlisted.r.ok && /accepted.*does not list.*next login/.test(unlisted.r.error) && fs.readFileSync(file, 'utf8') === la.plist(base)) {
+      ok('an accepted bootstrap is a success unless launchd answers that it does not list the agent; then it says so and keeps the plist');
+    } else fail('an accepted bootstrap was reported wrong', JSON.stringify({ mute: mute.r, unlisted: unlisted.r }));
+
+    fs.writeFileSync(file, 'older settings');
+    const stuck = run(la.install, { loaded: true, sticky: true, refusals: 3 });
+    if (!stuck.r.ok && /fake bootstrap failure.*old agent is still running.*next login.*--uninstall.*--install/.test(stuck.r.error)
+      && fs.readFileSync(file, 'utf8') === la.plist(base) && count(stuck.calls, 'bootstrap') === 3 && stuck.waits.filter((w) => w === 200).length === 25) {
+      ok('when the old agent will not leave, install says it runs the old settings, waited 5 s, and keeps the new plist');
+    } else fail('a stuck old agent was reported wrong', JSON.stringify(stuck));
+
+    const bad = [run(la.install, { refusals: 3 }), run(la.install, { refusals: 3, mute: true })];
+    if (bad.every((b) => !b.r.ok && /fake bootstrap failure.*plist was removed/.test(b.r.error) && count(b.calls, 'bootstrap') === 3) && !fs.existsSync(file)) {
+      ok('three failed bootstraps with no agent seen loaded are reported and leave no plist to start at the next login');
+    } else fail('a failed bootstrap left a plist or claimed success', JSON.stringify(bad));
+
+    run(la.install);
+    const gone = run(la.uninstall, { loaded: true });
+    const empty = run(la.uninstall);
+    if (gone.r.ok && gone.r.removed && !la.installed(home) && same(gone.calls, [OUT, PRINT, PRINT]) && empty.r.ok && empty.r.removed === false) {
+      ok('uninstall boots the agent out and removes the plist; with nothing installed it says so, even when bootout fails');
+    } else fail('uninstall is wrong', JSON.stringify({ gone, empty }));
+
+    run(la.install);
+    const left = run(la.uninstall, { loaded: true, sticky: true });
+    const orphan = run(la.uninstall, { loaded: true, sticky: true });
+    const told = (r) => !r.ok && /Nothing starts at the next login.*still has the agent loaded/.test(r.error) && r.error.includes('launchctl bootout gui/501/com.reckon.archive');
+    if (told(left.r) && left.r.removed === true && !la.installed(home) && told(orphan.r) && orphan.r.removed === false && left.waits.length === 25) {
+      ok('an agent launchd will not unload is not called uninstalled: the plist goes, and the command is shown to run');
+    } else fail('a stuck uninstall claimed success', JSON.stringify({ left: left.r, orphan: orphan.r }));
+
+    const ask = (o) => la.loaded({ uid: 501, exec: launchd(o).exec });
+    const timedOut = la.loaded({ uid: 501, exec: () => { throw Object.assign(new Error('timed out'), { status: null, code: 'ETIMEDOUT' }); } });
+    if (ask({ loaded: true }) === true && ask() === false && ask({ mute: true }) === null && timedOut === null) {
+      ok('loaded() answers true, false, or null when launchd could not be asked');
+    } else fail('loaded() is wrong', JSON.stringify([ask({ loaded: true }), ask(), ask({ mute: true }), timedOut]));
+
+    const look = (o) => la.status({ home, uid: 501, exec: launchd(o).exec });
+    const none = look();
+    const odd2 = path.join(home, 'a & <b>');
+    fs.mkdirSync(odd2);
+    fs.writeFileSync(path.join(odd2, 'node'), '');
+    run((o) => la.install({ ...o, node: path.join(odd2, 'node'), script: path.join(ROOT, 'bin', 'reckon') }));
+    const good = look({ loaded: true });
+    fs.rmSync(path.join(odd2, 'node'));
+    const moved = look({ loaded: true });
+    fs.writeFileSync(file, '<plist>not ours</plist>');
+    const junk = look({ mute: true });
+    if (!none.plist && !none.broken && none.loaded === false
+      && good.plist && !good.broken && good.loaded === true && good.node === path.join(odd2, 'node') && good.script === path.join(ROOT, 'bin', 'reckon')
+      && moved.broken && !moved.nodeExists && moved.scriptExists && junk.plist && junk.broken && junk.node === null && junk.loaded === null) {
+      ok('status() reads both pinned paths back, and calls a missing Node or an unreadable plist broken');
+    } else fail('status() is wrong', JSON.stringify({ none, good, moved, junk }));
 
     fs.rmSync(path.join(home, 'Library'), { recursive: true });
     fs.rmSync(path.join(home, '.cache'), { recursive: true });
-    calls.length = 0;
-    const other = [la.install({ ...base, platform: 'linux', exec: fake() }), la.uninstall({ ...base, platform: 'win32', exec: fake() })];
-    if (other.every((r) => !r.ok && /macOS only/.test(r.error)) && !calls.length && !fs.readdirSync(home).length) ok('outside macOS, install and uninstall refuse, write nothing and run nothing');
-    else fail('the login agent acted outside macOS', JSON.stringify({ other, calls }));
+    fs.rmSync(odd2, { recursive: true });
+    const noUid = [undefined, null, -1, 1.5, '501'].flatMap((uid) => [la.install, la.uninstall].map((fn) => { const d = launchd(); return { r: fn({ ...base, uid, exec: d.exec, sleep: d.sleep }), calls: d.calls }; }));
+    if (noUid.every((x) => !x.r.ok && /no user id/.test(x.r.error) && !x.calls.length) && !fs.readdirSync(home).length) {
+      ok('without a whole user id, install and uninstall refuse, write nothing and run nothing');
+    } else fail('a bad user id was accepted', JSON.stringify(noUid));
+    const other = [run((o) => la.install({ ...o, platform: 'linux' })), run((o) => la.uninstall({ ...o, platform: 'win32' }))];
+    if (other.every((x) => !x.r.ok && /macOS only/.test(x.r.error) && !x.calls.length) && !fs.readdirSync(home).length) ok('outside macOS, install and uninstall refuse, write nothing and run nothing');
+    else fail('the login agent acted outside macOS', JSON.stringify(other));
 
     // The command line, in a child whose child_process is a fake and whose PATH is empty: even a
     // broken refusal could neither reach the real launchctl nor see a real session.
-    const cli = (...argv) => {
-      const script = `
-        const cp = require('node:child_process');
-        const calls = [];
-        cp.execFileSync = (c, a) => { calls.push([c, ...a].join(' ')); return ''; };
-        cp.execFile = (c, a, o, cb) => { calls.push([c, ...a].join(' ')); process.nextTick(cb, null, ' 100 1 1 0.0 00:01 Thu Nov 26 10:00:00 2026 ?? node', ''); };
-        for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
-        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
-        process.on('exit', () => process.stdout.write('CALLS ' + JSON.stringify(calls)));
-        process.argv = [process.execPath, 'reckon', 'archive', ...${JSON.stringify(argv)}];
-        require(${JSON.stringify(path.join(ROOT, 'bin/archive.js'))});
-      `;
-      const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000, env: { HOME: home, USERPROFILE: home, PATH: home } });
+    const childScript = (argv, { root = ROOT, loaded = false, mute = false, refusals = 0, sticky = false, noPs = false, other = null, exitAfter = 0 } = {}) => `
+      const cp = require('node:child_process');
+      const calls = [];
+      let held = ${loaded}, refusals = ${refusals};
+      cp.execFileSync = (c, a) => {
+        calls.push([c, ...a].join(' '));
+        if (c === 'ps') return ${JSON.stringify(other)};
+        const refuse = (status) => { throw Object.assign(new Error('fake launchctl failure'), { status }); };
+        if (a[0] === 'print') { if (${mute}) refuse(null); if (!held) refuse(113); }
+        else if (a[0] === 'bootout') { if (!held) refuse(3); held = ${sticky}; }
+        else { if (refusals-- > 0) refuse(5); held = true; }
+        return '';
+      };
+      cp.execFile = (c, a, o, cb) => { calls.push([c, ...a].join(' ')); process.nextTick(cb, ${noPs} ? new Error('no ps') : null, ${noPs} ? '' : ' 100 1 1 0.0 00:01 Thu Nov 26 10:00:00 2026 ?? node', ''); };
+      for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      process.on('exit', () => process.stdout.write('CALLS ' + JSON.stringify(calls)));
+      if (${exitAfter}) setTimeout(() => process.exit(), ${exitAfter});
+      process.argv = [process.execPath, 'reckon', 'archive', ...${JSON.stringify(argv)}];
+      require(${JSON.stringify(path.join(root, 'bin/archive.js'))});
+    `;
+    const childEnv = (more) => ({ HOME: home, USERPROFILE: home, PATH: home, ...more });
+    const cli = (argv, opts = {}) => {
+      const r = spawnSync(process.execPath, ['-e', childScript(argv, opts)], { encoding: 'utf8', timeout: 30000, env: childEnv(opts.env) });
       const [out, tail] = String(r.stdout || '').split('CALLS ');
       let ran = null;
       try { ran = JSON.parse(tail); } catch { /* reported by the caller */ }
       return { status: r.status, out, err: String(r.stderr || ''), ran };
     };
-    const clash = [['--install', '--run'], ['--run', '--install'], ['--install', '--list'], ['--install', '--uninstall'], ['--uninstall', '--run']].map((a) => cli(...a));
+    const clash = [['--install', '--run'], ['--run', '--install'], ['--install', '--list'], ['--install', '--uninstall'], ['--uninstall', '--run']].map((a) => cli(a));
     if (clash.every((r) => r.status === 2 && /--(un)?install (takes only|goes alone)/.test(r.err) && r.ran && !r.ran.length) && !fs.readdirSync(home).length) {
       ok('the command line refuses --install or --uninstall mixed with another mode (exit 2) and does nothing');
     } else fail('a mixed command line was accepted', JSON.stringify(clash));
+    for (const argv of [['--uninstall', '--every', '5'], ['--uninstall', '--idle', '15']]) {
+      const r = cli(argv);
+      if (r.status === 2 && /--uninstall goes alone/.test(r.err) && r.ran && !r.ran.length && !fs.readdirSync(home).length) ok(`\`archive ${argv.join(' ')}\` exits 2 and does nothing`);
+      else fail(`\`archive ${argv.join(' ')}\` was accepted`, JSON.stringify(r));
+    }
 
-    const before = cli();
-    const inst = cli('--install');
+    const absent = cli([]);
+    const inst = cli(['--install']);
     const wrote = la.installed(home) ? fs.readFileSync(file, 'utf8') : '';
-    const after = cli();
-    if (inst.status === 0 && inst.ran && inst.ran.length === 2 && inst.ran.every((c) => /^launchctl (bootout|bootstrap) /.test(c))
-      && argsOf(wrote).slice(1).join(' ') === `${path.join(ROOT, 'bin', 'reckon')} archive --every 5 --idle 15` && argsOf(wrote)[0] === process.execPath
+    const script = path.join(ROOT, 'bin', 'reckon');
+    if (inst.status === 0 && inst.ran && inst.ran.map((c) => c.split(' ').slice(0, 2).join(' ')).join(',') === 'launchctl bootout,launchctl print,launchctl bootstrap,launchctl print'
+      && argsOf(wrote).slice(1).join(' ') === `${script} archive --every 5 --idle 15` && argsOf(wrote)[0] === process.execPath
       && /--uninstall/.test(inst.out) && /archive\.launchd\.log/.test(inst.out)) ok('`archive --install` loads this reckon with --every 5 --idle 15 and reads no process, so it archives nothing itself');
     else fail('`archive --install` did something else', JSON.stringify({ inst, wrote }));
-    if (/Login agent: not installed\. `reckon archive --install`/.test(before.out) && /Login agent: installed.*`reckon archive --uninstall`/.test(after.out)) {
-      ok('the report ends by saying whether the login agent is installed, and the command that changes it');
-    } else fail('the report does not say whether the login agent is installed', JSON.stringify({ before, after }));
-    const un = cli('--uninstall'), un2 = cli('--uninstall');
+    if (/starts now: within seconds its first pass archives the Claude Code sessions idle for 15 min or more/.test(inst.out)
+      && inst.out.includes(`Node:   ${process.execPath}\n`) && inst.out.includes(`reckon: ${script}\n`) && /moves, run `reckon archive --install` again/.test(inst.out)
+      && !/npx/.test(inst.out)) ok('`archive --install` says the first pass archives at once, and names the two pinned paths');
+    else fail('`archive --install` does not say what it just started', inst.out);
+
+    const said = {
+      absent,
+      loaded: cli([], { loaded: true }),
+      idle: cli([]),
+      mute: cli([], { mute: true }),
+      noPs: cli([], { noPs: true }),
+    };
+    run((o) => la.install(o));
+    said.moved = cli([], { loaded: true });
+    reset();
+    said.orphan = cli([], { loaded: true });
+    said.unknown = cli([], { mute: true });
+    const want = {
+      absent: /Login agent: not installed\. `reckon archive --install`/,
+      loaded: /Login agent: installed and loaded.*`reckon archive --uninstall`/,
+      idle: /Login agent: installed, not loaded now\. It should start at the next login; `reckon archive --install` loads it now/,
+      mute: /Login agent: installed \(.*could not be asked/,
+      noPs: /Login agent: installed, not loaded now/,
+      moved: /Login agent: broken: \/n\/bin\/node and \/r\/bin\/reckon no longer exist\. Run `reckon archive --install` again/,
+      orphan: /Login agent: loaded without its plist: it runs until you log out\. `reckon archive --uninstall` stops it/,
+      unknown: /Login agent: no plist, and launchd could not be asked/,
+    };
+    const unsaid = Object.keys(want).filter((k) => !want[k].test(said[k].out));
+    if (!unsaid.length) ok(`the report ends with what was measured about the login agent, in all ${Object.keys(want).length} cases`);
+    else fail('the report says something else about the login agent', JSON.stringify(unsaid.map((k) => [k, said[k]])));
+    if (said.noPs.status === 1 && /process list could not be read/.test(said.noPs.err) && /Login agent:/.test(said.noPs.out)) ok('a report that cannot list the sessions still says the login agent line');
+    else fail('a failed report lost the login agent line', JSON.stringify(said.noPs));
+
+    const lost = cli(['--install'], { refusals: 3 });
+    const none2 = !la.installed(home);
+    const kept = cli(['--install'], { loaded: true, sticky: true, refusals: 3 });
+    const stays = la.installed(home);
+    const halfway = cli(['--uninstall'], { loaded: true, sticky: true });
+    if (lost.status === 1 && /Not installed\. launchctl bootstrap failed/.test(lost.err) && !/Installed/.test(lost.out) && none2) {
+      ok('`archive --install` that cannot load the agent exits 1 and says Not installed.');
+    } else fail('a failed install was reported wrong', JSON.stringify({ lost }));
+    if (kept.status === 1 && stays && /The install did not finish\. .*old agent is still running/.test(kept.err) && !/Not installed/.test(kept.err)
+      && halfway.status === 1 && /The uninstall did not finish\. Nothing starts at the next login/.test(halfway.err) && !la.installed(home)) {
+      ok('when a plist stays or launchd keeps the agent, the command line says the job did not finish, not that nothing changed');
+    } else fail('a half-done install or uninstall was reported wrong', JSON.stringify({ kept, halfway }));
+
+    cli(['--install']);
+    const un = cli(['--uninstall'], { loaded: true }), un2 = cli(['--uninstall']);
     if (un.status === 0 && /^Removed /.test(un.out) && /Not installed\./.test(un2.out) && !la.installed(home)) ok('`archive --uninstall` removes it, then says Not installed.');
     else fail('`archive --uninstall` is wrong', JSON.stringify({ un, un2 }));
+
+    // From a copy under a folder named like the npx cache.
+    const npx = path.join(home, '_npx', 'abc');
+    for (const d of ['bin', 'lib']) fs.cpSync(path.join(ROOT, d), path.join(npx, d), { recursive: true });
+    const warned = cli(['--install'], { root: npx });
+    if (warned.status === 0 && /Warning: this reckon runs from the npx cache.*can be deleted/.test(warned.out)) ok('`archive --install` from the npx cache warns that it can be deleted');
+    else fail('an install pinned to the npx cache gave no warning', JSON.stringify(warned));
+    cli(['--uninstall'], { loaded: true });
+
+    // The loop: the "archiving" line is printed only when the lock was taken.
+    const lock = require('../lib/archiveloop').lockFile(home);
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, String(process.pid));
+    const refusedRun = cli(['--every', '5'], { other: 'node /x/bin/reckon archive --every 5', exitAfter: 5000 });
+    fs.rmSync(lock);
+    const started = cli(['--every', '5'], { exitAfter: 500 });
+    if (refusedRun.status === 1 && /Not started: .*already runs/.test(refusedRun.err) && !/archiving Claude Code/.test(refusedRun.out)
+      && started.status === 0 && /archiving Claude Code sessions idle 15 min or more, every 5 min/.test(started.out)) {
+      ok('`archive --every` says it is archiving only once the loop has started');
+    } else fail('the archiving line came out of turn', JSON.stringify({ refusedRun, started }));
+
+    // As the agent, stdout is appended to the log, as launchd does it.
+    const logFile = la.logPath(home);
+    const asAgent = (bytes, xpc, chmod) => {
+      fs.rmSync(logFile, { force: true });
+      fs.writeFileSync(logFile, 'x'.repeat(bytes));
+      const fd = fs.openSync(logFile, 'a');
+      if (chmod) fs.chmodSync(logFile, chmod);
+      const r = spawnSync(process.execPath, ['-e', childScript(['--help'])], { timeout: 30000, stdio: ['ignore', fd, fd], env: childEnv(xpc ? { XPC_SERVICE_NAME: xpc } : {}) });
+      fs.closeSync(fd);
+      fs.chmodSync(logFile, 0o644);
+      const after = fs.readFileSync(logFile, 'utf8');
+      return { status: r.status, kept: after.startsWith('x'), said: after.includes('reckon archive --every'), size: after.length };
+    };
+    const MB = 1024 * 1024;
+    const cut = asAgent(MB + 1, 'com.reckon.archive');
+    const small = asAgent(MB, 'com.reckon.archive');
+    const byHand = asAgent(MB + 1, null);
+    const foreign = asAgent(MB + 1, 'com.apple.Terminal');
+    const locked = asAgent(MB + 1, 'com.reckon.archive', 0o400);
+    if (cut.status === 0 && !cut.kept && cut.said && cut.size < 2000 && [small, byHand, foreign, locked].every((r) => r.status === 0 && r.kept && r.said)) {
+      ok('only the login agent empties its log, past 1 MB and before it prints; a log it cannot cut stops nothing');
+    } else fail('the agent log is handled wrong', JSON.stringify({ cut, small, byHand, foreign, locked }));
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 }
 
@@ -4270,6 +4526,7 @@ async function phase4() {
   await step('open only', async () => { await openOnly(); });
   await step('actions', async () => { await actions(); });
   await step('archive', async () => { await archiveSessions(); });
+  await step('archive lock', async () => { await archiveLock(); });
   await step('login agent', async () => { loginAgent(); });
   await step('memory plan', async () => { await memoryPlan(); });
   await step('phase 4', async () => { await phase4(); });
