@@ -217,6 +217,9 @@ downloaded, and everything else works without it.
 - It reads `~/.cache/reckon/watch.json` itself. It opens no port and talks to no one.
 - It runs nothing. Click it for a card with the headline and the command as **text**, with a copy
   button; the card starts closed and closes by itself after 15 seconds.
+- The window runs nothing, but the `reckon watch --pet` that opens it also turns the
+  [session archiver](#archiving-idle-claude-code-sessions-if-you-ask) on by default (idle 15 minutes,
+  checked every 5). `--no-archive` leaves it off.
 - Right-click it to hide it for an hour, hide it, or quit. Drag it anywhere; it remembers the place in
   `~/.cache/reckon/pet.json`.
 - It leaves when the watcher does, including when the watcher is killed. It does not come back until the
@@ -243,7 +246,10 @@ the log and the state file.
 Each Claude Code session holds 200 to 300 MB even while nobody uses it. `reckon archive` finds the
 ones idle for 15 minutes or more and, only when you say so, ends them with a polite stop (SIGTERM).
 The conversation stays on disk, and `claude --resume <id>` brings it back. It is the one thing
-reckon does without a click, and it never starts by itself.
+reckon does without a click. It starts by itself at login only after you run
+`reckon archive --install` (macOS), which writes a LaunchAgent
+(`~/Library/LaunchAgents/com.reckon.archive.plist`) that runs `reckon archive --every 5` at every
+login, and starts it right away too. `reckon archive --uninstall` removes it.
 
 ```bash
 node bin/reckon archive              # report only: every live session, and why it would or would not go
@@ -251,7 +257,16 @@ node bin/reckon archive --run        # archive the idle ones once
 node bin/reckon archive --every 5    # archive now and every 5 minutes, until ctrl+c
 node bin/reckon archive --list       # what was archived, with the command that resumes each
 node bin/reckon archive --idle 30    # a longer threshold (5 minutes at least)
+node bin/reckon archive --install    # macOS: run --every 5 at every login, from now on
+node bin/reckon archive --uninstall  # remove that login agent
 ```
+
+The login agent logs to `~/.cache/reckon/archive.launchd.log`. It shares one lock with
+`reckon watch --pet`, so only one archiving loop runs at a time: while another loop holds the lock,
+the agent exits and launchd tries again 5 minutes later; while the agent holds it, the pet's watcher
+says its archiver did not start and goes on watching. `--no-archive` turns off the pet's loop, not the
+login agent. The plist names the Node and the copy of reckon that installed it: if either one moves
+(a Node upgrade can do that), run `--install` again.
 
 A session stays alive when its conversation (or a subagent's) was written within the threshold, its
 terminal was used, it uses 2% of a core or more, it runs anything but its own idle tool servers, it

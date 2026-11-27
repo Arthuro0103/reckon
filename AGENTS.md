@@ -13,8 +13,11 @@ It deletes nothing a person did not click, and you may not delete anything.
   script the page. Point to the row. The human clicks.
 - One action runs without a click, and only when the human starts it: `reckon archive --run`
   or `reckon archive --every <min>` ends (SIGTERM) Claude Code sessions idle for 15 minutes or
-  more, whose conversation stays on disk (owner's decision, 2026-11-24). Never start either one
-  yourself. `reckon archive` alone only reports, and you may run it.
+  more, whose conversation stays on disk (owner's decision, 2026-11-24). `reckon archive --install`
+  writes a LaunchAgent (in `~/Library/LaunchAgents/`) that starts `reckon archive --every` at login
+  (owner's decision, 2026-11-27), and `--uninstall` removes it. Never run `--install`,
+  `--uninstall`, `--run` or `--every` on your own. `reckon archive` alone only reports, and you may
+  run it.
 - Every recommendation carries its `proof` and what the user would `lose` if it were wrong.
   "Cannot judge" is an answer, not an invitation to guess.
 - reckon writes only inside `~/.cache/reckon/`, plus `./reckon-report.txt` from `reckon report`.
