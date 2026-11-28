@@ -85,7 +85,7 @@ A counter that goes backwards (a reboot) is not a rate, and `null` counters are 
 **MB, not KB.** Converting twice is how a number ends up a thousand times too big.
 `null` when swap cannot be read — which is not the same as a machine with no swap.
 
-### `processList()` → array · **light**
+### `processList({ cutIsNoReading = false })` → array · **light**
 ```js
 [ { pid: 4711, ppid: 1, rssKB: 224188, cpuPct: 1.4, ageS: 88231, tty: null,
     command: '/Applications/…/Chrome', family: 'Chrome',
@@ -93,6 +93,11 @@ A counter that goes backwards (a reboot) is not a rate, and `null` counters are 
 ```
 Every process, unfiltered — the "under 2 MB changes nothing on screen" cut is a product
 decision and belongs to the caller. `[]` on failure.
+
+`cutIsNoReading: true` makes a listing whose command a signal Node did not send ended (the
+field `cut` of `lib/sh.js`) `[]` too, even when rows were printed before the signal. Without it
+those rows are read. Only `lib/act.js` (its engine's process list) passes it. A platform that
+does not read `cut` accepts the option and ignores it.
 
 `ageS` is seconds since the process started, as a number to compute with — unlike
 `selfProcess().elapsed`, which is a display string. `null` where the platform does not
@@ -140,7 +145,7 @@ falls back to the executable's own name.
 Summed RSS exceeds physical RAM because shared memory is counted in every process. The
 caller says so on screen; do not try to correct for it here.
 
-### `listeningPorts()` → array | null · **light** · OPTIONAL
+### `listeningPorts({ cutIsNoReading = false })` → array | null · **light** · OPTIONAL
 ```js
 [ { pid: 83905, port: 3010 } ]
 ```
@@ -152,6 +157,9 @@ their orphaned dev server is harmless when it never checked.
 
 Unprivileged scope is correct here, not a shortfall — the server somebody forgot to stop
 is running as them.
+
+`cutIsNoReading: true` makes it `null` when a signal Node did not send ended the command (`cut`,
+as in `processList`), whatever it printed. Only the archiver's probe (`lib/archive.js`) passes it.
 
 ---
 
@@ -227,13 +235,16 @@ when this can be read; without it every session is "cannot judge" and has no but
 The working folder of one process. Only the path, never a file in it. `null` when it cannot be
 read. Used to find which `~/.claude/projects/<folder>` holds a session's transcripts.
 
-### `processArgs(pids)` → object | null · **light** · OPTIONAL
+### `processArgs(pids, { cutIsNoReading = false })` → object | null · **light** · OPTIONAL
 ```js
 { 4121: 'node /Users/me/.npm/_npx/9f/node_modules/.bin/mcp-server-filesystem /Users/me' }
 ```
 The full command lines of the given pids only, never the whole table. `null` when the tool did
 not answer. The caller keeps a tool name it matched and nothing else: the command line is never
 stored, logged or shown. Without it no orphaned MCP or tool server is recognised.
+
+`cutIsNoReading: true` makes it `null` when a signal Node did not send ended the command (`cut`,
+as in `processList`), whatever it printed. Only the archiver's probe (`lib/archive.js`) passes it.
 
 ### `selfProcess(pid)` → object | null · **light**
 ```js

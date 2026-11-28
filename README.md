@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/img/banner.svg" alt="reckon: your computer is full, this tells you what to do about it. Local, deletes nothing you did not click." width="100%">
+  <img src="docs/img/banner.svg" alt="reckon: your computer is full, this tells you what to do about it. Local, deletes nothing of yours you did not click." width="100%">
 </p>
 
-**reckon tells you what to do about a full or struggling computer, and never deletes anything you did not click.** It runs on your machine, on macOS and Windows, with no dependencies and no telemetry.
+**reckon tells you what to do about a full or struggling computer, and never deletes anything of yours you did not click.** It runs on your machine, on macOS and Windows, with no dependencies and no telemetry.
 
 ## Why it exists
 
@@ -11,7 +11,7 @@ It started because my computer felt painfully slow. An AI assistant went through
 That is one machine and one author, so read it as the story of why the tool exists, not as a benchmark. Three decisions came out of it:
 
 1. **A decision, not a treemap.** Most disk tools draw the folders and leave the thinking to you. reckon opens with what you can free, and why each item is safe.
-2. **It never deletes anything on its own.** It reads your machine, works out what it thinks, hands you the command, and stops. You run it, or you click **Do** on a row from its closed table of actions, read the preview and confirm (below).
+2. **It never deletes anything of yours on its own.** It reads your machine, works out what it thinks, hands you the command, and stops. You run it, or you click **Do** on a row from its closed table of actions, read the preview and confirm (below).
 3. **"Cannot judge" is an answer.** It only calls something disposable when it can prove the machine rebuilds it. Everything else it names and leaves alone.
 
 ![The Overview tab: "You can free 9.95 GB", the items behind that number, and what changed since the last scan](docs/img/overview.png)
@@ -24,7 +24,7 @@ Every item carries three things, always: **how much it frees**, **the proof of t
 
 ![How reckon works: it reads your machine, judges every item, hands you the command, and you run it](docs/img/flow.svg)
 
-### It deletes only with one click
+### It deletes nothing of yours without a click
 
 Not a safety toggle, a design constraint. reckon's own files go inside `~/.cache/reckon/`; outside it, it writes two, each only on a command you type: `./reckon-report.txt` (`reckon report`) and `~/Library/LaunchAgents/com.reckon.archive.plist` (`reckon archive --install`; `--uninstall` removes it). It reads your machine, works out what it thinks, and shows you the proof. Anything that changes your machine (sudo, DNS and `/etc/hosts` among it) is handed to you as a command to run yourself.
 
@@ -65,7 +65,7 @@ That rule is why the interesting work is in the *judgement*, not in the deleting
 
 A panel that runs all the time spends the memory it is measuring. So the footer shows, always, how much RAM and CPU `reckon` itself is using and how that compares to what it found. In the Overview above: 94.8 MB of RAM (0.58% of the machine) and 4.8% CPU, pointing at 9.95 GB. If that ever inverts, the footer says so instead of hiding it.
 
-The architecture follows from that. No framework, no bundler, **no dependencies at all**. Collection happens on demand: between your clicks the process sits at 0% CPU. There is no telemetry; nothing leaves the machine. `reckon watch`, below, never starts unless you run it. A background process that starts by itself exists only after `reckon archive --install` (macOS): launchd starts it at every login, and it [archives idle Claude Code sessions](#archiving-idle-claude-code-sessions-if-you-ask).
+The architecture follows from that. No framework, no bundler, **no dependencies at all**. Collection happens on demand: between your clicks the process sits at 0% CPU. There is no telemetry; nothing leaves the machine. `reckon watch`, below, never starts unless you run it. A background process that starts by itself exists only after `reckon archive --install` (macOS): launchd starts it at every login (unless it is turned off in System Settings or with launchctl), and it [archives idle Claude Code sessions](#archiving-idle-claude-code-sessions-if-you-ask).
 
 ## Who it is for
 
@@ -245,19 +245,20 @@ the log and the state file.
 
 Each Claude Code session holds 200 to 300 MB even while nobody uses it. `reckon archive` finds the
 ones idle for 15 minutes or more and, only when you say so, ends them with a polite stop (SIGTERM).
-The conversation stays on disk, and `claude --resume <id>` brings it back. It is the one thing
-reckon does without a click. It starts by itself at login only after you run
+The conversation stays on disk, and `claude --resume <id>` brings it back. Of the actions reckon takes, it is the
+only one that runs without a click. It starts by itself at login only after you run
 `reckon archive --install` (macOS), which writes a LaunchAgent
 (`~/Library/LaunchAgents/com.reckon.archive.plist`) that runs `reckon archive --every 5` at every
-login, and starts it right away too. `reckon archive --uninstall` removes it.
+login, unless you turn it off under Login Items in System Settings or with `launchctl disable`. It
+starts archiving right away only when no other archiving loop holds the lock. `reckon archive --uninstall` removes it.
 
 ```bash
 node bin/reckon archive              # report only: every live session, and why it would or would not go
 node bin/reckon archive --run        # archive the idle ones once
-node bin/reckon archive --every 5    # archive now and every 5 minutes, until ctrl+c
+node bin/reckon archive --every 5    # archive now and every 5 minutes, until ctrl+c or until it loses its lock and cannot take it back
 node bin/reckon archive --list       # what was archived, with the command that resumes each
 node bin/reckon archive --idle 30    # a longer threshold (5 minutes at least)
-node bin/reckon archive --install    # macOS: run --every 5 at every login, from now on
+node bin/reckon archive --install    # macOS: run --every 5 at every login (unless turned off), from now on
 node bin/reckon archive --uninstall  # remove that login agent
 ```
 
@@ -276,9 +277,22 @@ The lock has limits:
   lost the file can read it. It takes a process frozen for more than 250 ms while taking the lock, or
   the file removed (by hand, or by a cache cleaner) while a loop runs or a lock is being taken.
 - A reckon older than this version neither checks the lock again nor stops. **Before upgrading** from
-  an earlier version, stop the login agent (`reckon archive --uninstall`) and `reckon watch --pet`;
+  an earlier version, stop the login agent (`reckon archive --uninstall`), `reckon watch --pet` and any
+  `reckon archive --every` loop left running in a terminal;
   after upgrading, run `reckon archive --install` again.
 - A lock file that cannot be read is never taken. If it stays unreadable, remove it by hand.
+- A lock file that can be read but not replaced is never taken either: the `uchg` flag on it, an ACL
+  that denies `delete` on it, or one that denies `delete_child` on `~/.cache/reckon`. In those three
+  cases `reckon archive --install` still prints its first-pass lines and exits 0, but every
+  `reckon archive --every` (what the agent runs) stops at once with "Not started: Could not take
+  …/archive.pid", written to `~/.cache/reckon/archive.launchd.log`, and archives nothing. `rm` on the
+  file fails too. See them with `ls -lO ~/.cache/reckon/archive.pid` (flag) and `ls -le` on the file
+  or `ls -lde ~/.cache/reckon` (ACL); clear them with `chflags nouchg <file>` or `chmod -N <file or
+  folder>`. Then the lock can be taken again. With the `delete_child` ACL, each start also leaves one
+  `archive.pid.<pid>.tmp` (holding that start's pid) in `~/.cache/reckon`, which neither reckon nor
+  `rm` can remove until the ACL is cleared. The agent's plist asks launchd to start it again whenever
+  it exits (`KeepAlive`), at most once every 300 s (`ThrottleInterval`), so one more such file comes
+  with every start.
 
 A session stays alive when its conversation (or a subagent's) was written within the threshold, its
 terminal was used, it uses 2% of a core or more, it runs anything but its own idle tool servers, it
@@ -405,7 +419,7 @@ surface. Nothing else needs to change.
   removes without a click are its own: the `archive.pid` lock when its loop ends, the temporary
   `archive.pid.<pid>.tmp` made while taking that lock, the login agent's plist on `--uninstall` or
   when every try of `--install` to load it fails, and what the agent's log holds once it passes 1 MB
-  (its other logs are trimmed too). The
+  (reckon's own logs, `actions.log` and `watch.log`, and its history files are trimmed too). The
   disk actions run on a Mac; on Windows those rows stay text to copy. Some things will **never** get a button: anything that needs
   `sudo`, DNS changes, `/etc/hosts`, Time Machine snapshots, `purge` (a placebo: it empties a file
   cache macOS already treats as free memory), an automatic `kill -9` (only ever offered as its

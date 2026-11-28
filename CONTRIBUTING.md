@@ -6,7 +6,7 @@ declined regardless of how good the rest of it is — say so in the review rathe
 merging it and fixing it later, because "later" is how the constraint quietly stops being
 true.
 
-## 1. Nothing changes the machine except a clicked action from the table in `lib/act.js`
+## 1. Nothing of yours changes except by a clicked action from the table in `lib/act.js` (exceptions below)
 
 This is the rule the whole project is built to prove, not a default that can be relaxed
 for one feature. reckon reads your machine, works out what it thinks, hands you the exact

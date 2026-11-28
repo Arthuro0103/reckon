@@ -1095,13 +1095,21 @@ async function archiveSessions() {
     const two = loopMod.start({ act: slow, everyMs: 3600000, home: lh });
     if (one.ok && two.error && /already runs/.test(two.error)) ok('a second archiving loop is refused while one runs');
     else fail('two archiving loops ran at once', JSON.stringify({ one: !!one.ok, two }));
-    let done = false;
+    let done = false, third = null;
     const st = one.stop().then(() => { done = true; });
     await new Promise((r) => setTimeout(r, 30));
     const waited = !done;
+    // While stop() waits for that pass, the lock is still this loop's: the file names this process,
+    // and another loop that starts meanwhile is refused.
+    let during = 'gone';
+    try { during = fs.readFileSync(loopMod.lockFile(lh), 'utf8').trim(); } catch { /* reported below */ }
+    third = loopMod.start({ act: { archiveIdle: async () => ({ ok: true, results: [] }) }, everyMs: 3600000, home: lh });
     release(); await st;
+    if (third.ok) await third.stop();
     if (waited && done && passes === 1 && !fs.existsSync(loopMod.lockFile(lh))) ok('stopping the loop waits for the pass in progress, then frees the lock');
     else fail('the loop stopped mid-pass or kept its lock', JSON.stringify({ waited, done, passes }));
+    if (during === String(process.pid) && third.error && /already runs/.test(third.error)) ok('while stop() waits for the pass in progress, the lock file still names this process and a new loop is refused');
+    else fail('the lock was let go before the pass in progress ended', JSON.stringify({ during, third: third.error || 'started' }));
   } finally { fs.rmSync(lh, { recursive: true, force: true }); }
   const w = require('../lib/watch');
   if (w.parse(['--pet']).archive === true && w.parse(['--pet', '--no-archive']).archive === false) ok('watch --pet archives idle sessions unless --no-archive');
@@ -1110,6 +1118,828 @@ async function archiveSessions() {
   const low = await engine().archiveIdle({ idleS: 60, run: true });
   if (!low.ok && archive.parseIdle(4) === null && archive.parseIdle(15) === 900) ok('the idle threshold cannot go under 5 minutes');
   else fail('an idle threshold under 5 minutes was accepted');
+}
+
+// A stop asked in the middle of a pass (ctrl+c, a bootout, a logout): the session already signalled
+// is settled and logged, and no further one is signalled. Fake machines only: the one "kill" in the
+// last case goes to a fake child_process inside a child this test started.
+async function archiveStop() {
+  const os = require('node:os');
+  const { spawn } = require('node:child_process');
+  const act = require('../lib/act');
+  const NOW = 1795500000000;
+  const ID = (n) => `0e7ddf50-913c-4453-aba4-0c768c44${String(n).padStart(4, '0')}`;
+  const PIDS = [201, 202, 203];
+  const proc = (pid) => ({ pid, ppid: 50, rssKB: 300 * 1024, cpuPct: 0.1, ageS: 3600, startedAt: NOW - 3600000, tty: null, command: '/x/.local/bin/claude' });
+  const records = PIDS.map((pid, i) => ({ pid, sessionId: ID(i + 1), cwd: `/w/p${i + 1}`, kind: 'interactive', entrypoint: 'orca', status: 'idle', startedAt: NOW - 3600000 + 900 }));
+  const probe = { now: () => NOW, home: () => '/h', records: async () => records, ports: async () => [], argsOf: async () => ({}),
+    conversationAt: async () => ({ at: NOW - 40 * 60000, file: 'f', dirShown: '~/.claude/projects/x' }), ttyTouchedAt: async () => NOW - 3600000 };
+  // `onRead(n)` runs at every process list taken after the first kill, n counting from 1. A pid
+  // signalled stays listed while `keep()` says so; the readings are real 250 ms apart.
+  // `atList(n)` runs at every process list, n counting from 1 (the first one is the survey's); when
+  // it returns 'hang' that list never answers, and when it returns 'empty' that list is [] (a ps that
+  // a signal cut short). `pre` aborts the stop before archiveIdle is called. `archive` may be a
+  // function of the stop, which builds the survey's probe.
+  // `late` collects every command sent while the stop was already asked. `listsAfterLog` counts the
+  // process lists asked after the last actions.log line was written.
+  const pass = async ({ onRead = () => {}, keep = () => false, hang = false, atList = () => {}, pre = false, archive = probe } = {}) => {
+    const stop = new AbortController();
+    const ran = [], logged = [], late = [];
+    let list = [proc(50), ...PIDS.map(proc)], reads = 0, lists = 0, listsAtLog = 0;
+    if (pre) stop.abort();
+    if (typeof archive === 'function') archive = archive(stop);
+    const engine = act.createEngine({ now: () => NOW, selfPid: 900, archive, memoryStats: async () => null, memoryPressure: async () => null,
+      log: { append: (e) => { logged.push(e); listsAtLog = lists; return true; }, read: () => [] },
+      processList: async () => {
+        const at = atList(++lists, stop);
+        if (at === 'hang') return new Promise(() => {});
+        if (at === 'empty') return [];
+        if (ran.length) {
+          const back = onRead(++reads, stop);
+          if (hang && back === 'hang') return new Promise(() => {});
+          if (!keep()) list = list.filter((p) => !ran.some((a) => a[2] === String(p.pid)));
+        }
+        return list;
+      },
+      exec: async (cmd, args) => { if (stop.signal.aborted) late.push([cmd, ...args].join(' ')); ran.push([cmd, ...args]); return { ok: true, out: '', erro: null }; } });
+    const r = await Promise.race([engine.archiveIdle({ idleS: 15 * 60, run: true, signal: stop.signal }), new Promise((res) => setTimeout(() => res('HUNG'), 3000))]);
+    return { r, ran: ran.map((a) => a.join(' ')), logged, late, listsAfterLog: lists - listsAtLog };
+  };
+  // Session 202's conversation was written 1 min ago: it is kept, not idle.
+  const oneActive = { ...probe, conversationAt: async (home, cwd, id) => ({ at: id === ID(2) ? NOW - 60000 : NOW - 40 * 60000, file: 'f', dirShown: '~/.claude/projects/x' }) };
+
+  // 1. The stop comes while the first session is being settled: it is still alive at that reading.
+  let first = true;
+  const mid = await pass({ onRead: (n, stop) => { if (n === 1) stop.abort(); }, keep: () => { const k = first; first = false; return k; } });
+  const done = mid.logged.filter((e) => e.ok);
+  if (mid.r !== 'HUNG' && mid.ran.join(',') === 'kill -TERM 201' && mid.logged.length === 1 && done.length === 1 && done[0].info.sessionId === ID(1)
+    && mid.r.results.length === 1 && mid.r.results[0].pid === 201 && mid.r.results[0].ok && mid.r.stopped === true && mid.r.notReached === 2) {
+    ok('a stop asked while the first of 3 idle sessions is settled: one kill -TERM, one actions.log line, its result returned, the other two neither signalled nor logged');
+  } else fail('a stop in the middle of a pass went on signalling, or lost the session in flight', JSON.stringify(mid));
+  // 1b. The same pass: once 201's settle is over and its line logged, no process list is asked (the
+  // check of 202 would read one), and the pass returns stopped with 202 and 203 not reached.
+  if (mid.r !== 'HUNG' && mid.logged.length === 1 && mid.listsAfterLog === 0 && mid.r.stopped === true && mid.r.notReached === 2) {
+    ok('a stop asked while the first of 3 idle sessions is settled: after that settle the engine asks for no process list, and the pass returns stopped with 2 not reached');
+  } else fail('a stop asked during a settle still started the check of the next session', JSON.stringify({ listsAfterLog: mid.listsAfterLog, logged: mid.logged.length, r: mid.r }));
+
+  // 2. The stop comes while the second session is being checked again, just before its signal.
+  const atCheck = await pass({ onRead: (n, stop) => { if (n === 2) stop.abort(); } });
+  if (atCheck.r !== 'HUNG' && atCheck.ran.join(',') === 'kill -TERM 201' && atCheck.logged.length === 1 && atCheck.r.results.length === 1 && atCheck.r.notReached === 2) {
+    ok('a stop asked while the next session is checked again: that session gets no signal');
+  } else fail('a session was signalled after the stop was asked', JSON.stringify(atCheck));
+
+  // 3. That check never answers: the pass does not wait for it.
+  const stuck = await pass({ hang: true, onRead: (n, stop) => { if (n === 2) { stop.abort(); return 'hang'; } return null; } });
+  if (stuck.r !== 'HUNG' && stuck.ran.join(',') === 'kill -TERM 201' && stuck.r.results.length === 1 && stuck.r.notReached === 2) {
+    ok('a check still running when the stop comes is not waited for');
+  } else fail('the pass waited for a check after the stop', JSON.stringify({ r: stuck.r === 'HUNG' ? 'HUNG after 3 s' : stuck.r, ran: stuck.ran }));
+
+  // 4. Without a stop, the same machine gets all three.
+  const all = await pass();
+  if (all.r !== 'HUNG' && all.ran.length === 3 && !all.r.stopped && all.r.notReached === undefined) ok('without a stop, the pass signals all three idle sessions');
+  else fail('a pass with no stop asked was cut short', JSON.stringify(all));
+
+  // 4b. The stop is already asked when the first process list or the survey comes back: before
+  // archiveIdle is called, during that list (rows, or [] as from a ps the stop cut short), or
+  // during the survey's read of the session records (records, or none) or of a conversation. Every
+  // later list never answers, so a pass that checks a session after the stop hangs (HUNG after 3 s).
+  // Each gives notJudged: no session judged, nothing sent, nothing logged.
+  const hangAfter = (first) => (n, stop) => { if (n === 1) { stop.abort(); return first; } return 'hang'; };
+  const inSurvey = (key, back) => (stop) => ({ ...probe, [key]: async (...a) => { stop.abort(); return back === undefined ? probe[key](...a) : back; } });
+  const early = [
+    ['before the pass', await pass({ pre: true })],
+    ['during the first process list', await pass({ archive: oneActive, atList: hangAfter(null) })],
+    ['during the first process list, which comes back empty', await pass({ atList: hangAfter('empty') })],
+    ['while the session records are read', await pass({ atList: (n) => (n > 1 ? 'hang' : null), archive: inSurvey('records') })],
+    ['while the session records are read, which come back unread', await pass({ atList: (n) => (n > 1 ? 'hang' : null), archive: inSurvey('records', null) })],
+    ['while a conversation is read', await pass({ atList: (n) => (n > 1 ? 'hang' : null), archive: inSurvey('conversationAt') })],
+  ];
+  const notJudged = (x) => x.r !== 'HUNG' && !x.ran.length && !x.late.length && !x.logged.length
+    && JSON.stringify(x.r, Object.keys(x.r).sort()) === JSON.stringify({ dryRun: x.r.dryRun, idleS: 900, notJudged: true, ok: true, ran: true, results: [], sessions: [], stopped: true });
+  const wrongEarly = early.filter(([, x]) => !notJudged(x));
+  if (!wrongEarly.length) {
+    ok(`a stop already asked when the process list or the survey comes back (${early.length} cases: ${early.map(([w]) => w).join('; ')}) gives notJudged: no session judged, none signalled, nothing logged`);
+  } else fail('a stop asked before the sessions were judged did something else', JSON.stringify(wrongEarly.map(([w, x]) => ({ w, ...x, r: x.r === 'HUNG' ? 'HUNG after 3 s' : x.r }))));
+
+  // 4c. With session 202 active, the stop comes while 201 is settled: one idle session is not reached.
+  let first2 = true;
+  const midActive = await pass({ archive: oneActive, onRead: (n, stop) => { if (n === 1) stop.abort(); }, keep: () => { const k = first2; first2 = false; return k; } });
+  if (midActive.r !== 'HUNG' && midActive.ran.join(',') === 'kill -TERM 201' && midActive.r.results.length === 1 && midActive.r.stopped === true && midActive.r.notReached === 1) {
+    ok('with 2 of 3 sessions idle, a stop while the first is settled counts 1 idle session not reached: the active one is not counted');
+  } else fail('notReached counted something other than the idle sessions the pass did not reach', JSON.stringify(midActive));
+
+  // 4d. The stop asked from a promise callback, k microtasks after the check of 201 read the process
+  // list, for k = 0..80: at no k is a command sent once the stop was asked. Some k land before the
+  // decision on 201 (no kill) and some after it (201, and maybe more, signalled before the stop);
+  // both must occur, or the sweep did not cross the moment the pass decides.
+  const sweep = [];
+  for (let k = 0; k <= 80; k++) {
+    const x = await pass({ atList: (n, stop) => {
+      if (n !== 2) return null;
+      let p = Promise.resolve();
+      for (let i = 0; i < k; i++) p = p.then(() => {});
+      p.then(() => stop.abort());
+      return null;
+    } });
+    sweep.push({ k, hung: x.r === 'HUNG', ran: x.ran.length, late: x.late });
+  }
+  const sentLate = sweep.filter((x) => x.hung || x.late.length);
+  if (!sentLate.length && sweep.some((x) => x.ran === 0) && sweep.some((x) => x.ran > 0)) {
+    ok(`a stop asked k microtasks after the check of the first session began, for each of ${sweep.length} values of k: no command is sent once the stop was asked, whether it lands before or after the decision`);
+  } else fail('a command was sent after the stop was asked, or the sweep did not cross the decision', JSON.stringify({ sentLate, kills: sweep.map((x) => x.ran).join('') }));
+
+  // 4e. The loop gives every pass one AbortSignal. After 12 passes on one signal, none of their
+  // abort listeners is left on it.
+  {
+    const { getEventListeners } = require('node:events');
+    const one = new AbortController();
+    const sent = [];
+    let list = [];
+    const engine = act.createEngine({ now: () => NOW, selfPid: 900, archive: probe, memoryStats: async () => null, memoryPressure: async () => null,
+      log: { append: () => true, read: () => [] }, processList: async () => list,
+      exec: async (cmd, args) => { sent.push(args[1]); list = list.filter((p) => String(p.pid) !== args[1]); return { ok: true, out: '', erro: null }; } });
+    for (let i = 0; i < 12; i++) {
+      list = [proc(50), ...PIDS.map(proc)];
+      await engine.archiveIdle({ idleS: 15 * 60, run: true, signal: one.signal });
+    }
+    const left = getEventListeners(one.signal, 'abort').length;
+    if (left === 0 && sent.length === 36) ok('12 passes on one AbortSignal, 3 sessions signalled in each, leave no abort listener on it');
+    else fail('a pass left its abort listener on the signal', JSON.stringify({ left, sent: sent.length }));
+  }
+
+  if (process.env.RECKON_CHECK_CHILD) { ok('(the stop sent to a running `archive --every` and `--run` runs once, in the parent suite)'); return; }
+  // 5. `reckon archive --every 5` and `--run` in a child with a fake child_process and an empty PATH.
+  // Its ps lists 3 idle claude sessions (records and conversations in a temporary HOME); its kill
+  // only writes TERM <pid> on stderr. A process list asked after that kill gets no answer until the
+  // child gets the stop signal, which this test sends as soon as it reads TERM; the signalled pid is
+  // gone from that answer. So the stop lands in the middle of the settle, however late it arrives.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-archive-stop-'));
+  try {
+    const aitools = require('../lib/aitools');
+    const start = new Date(Math.floor((Date.now() - 2 * 3600000) / 1000) * 1000);
+    const two = (n) => String(n).padStart(2, '0');
+    const [wd, mon] = start.toString().split(' ');
+    const lstart = `${wd} ${mon} ${two(start.getDate())} ${two(start.getHours())}:${two(start.getMinutes())}:${two(start.getSeconds())} ${start.getFullYear()}`;
+    const old = (Date.now() - 3600000) / 1000;
+    fs.mkdirSync(path.join(home, '.claude', 'sessions'), { recursive: true });
+    PIDS.forEach((pid, i) => {
+      const cwd = path.join(home, `p${i + 1}`);
+      fs.writeFileSync(path.join(home, '.claude', 'sessions', `${pid}.json`), JSON.stringify({ pid, sessionId: ID(i + 1), cwd, kind: 'interactive', entrypoint: 'orca', status: 'idle', startedAt: start.getTime() + 900 }));
+      const dir = aitools.projectDir(home, cwd);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `${ID(i + 1)}.jsonl`), '{}\n');
+      fs.utimesSync(path.join(dir, `${ID(i + 1)}.jsonl`), old, old);
+    });
+    const ps = PIDS.map((pid) => ` 307200 ${pid} 50 0.1 02:00:00 ${lstart} ?? /x/.local/bin/claude`);
+    // Each command gets each of SIGINT (ctrl+c), SIGTERM (launchd, kill) and SIGHUP (a closed
+    // terminal). The child adds its own handler for the signal only after reckon registered one, so a
+    // signal reckon does not handle ends the child the way it would end reckon.
+    // `stuck`: a signalled pid is gone from the next list, and the list that checks 202 again never
+    // answers while a timer keeps the child's event loop busy; the stop is sent once that check runs.
+    // In every case the child's own handler writes 4 MB to its stdout and 4 MB to its stderr, both
+    // pipes, before the pass goes on, so the lines that follow are still queued when the pass returns.
+    // This test stops reading the stderr pipe when it sends the stop, and reads it again only once the
+    // stop line is on stdout: the 4 MB of stderr can reach it only if the exit waits for them.
+    // The first run of the character, 4 MB long and ended by a newline (one linear scan: a pattern
+    // ending in \n would rescan a run cut short from each of its positions).
+    const fourMB = (text, run) => { const m = run.exec(text); return !!m && m[0].length === 4 * 1024 * 1024 && text[m.index + m[0].length] === '\n'; };
+    const runs = [];
+    for (const argv of [['--every', '5'], ['--run']]) for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) runs.push([argv, sig]);
+    runs.push([['--run'], 'SIGTERM', true]);
+    for (const [argv, sig, stuck] of runs) {
+      fs.rmSync(path.join(home, '.cache'), { recursive: true, force: true });
+      const script = `
+        const cp = require('node:child_process');
+        const calls = [], killed = [], held = [];
+        let termed = false, listsAfterKill = 0, waiting = null;
+        const rows = () => ${JSON.stringify(ps)}.filter((l) => !((termed || ${!!stuck}) && killed.some((k) => l.includes(' ' + k + ' 50 ')))).join('\\n');
+        const onStop = () => {
+          termed = true;
+          process.stdout.write('#'.repeat(4 * 1024 * 1024) + '\\n');
+          process.stderr.write('%'.repeat(4 * 1024 * 1024) + '\\n');
+          for (const cb of held.splice(0)) process.nextTick(cb, null, rows(), '');
+          clearInterval(waiting);
+        };
+        Atomics.wait = () => 'timed-out';
+        cp.execFileSync = () => { throw new Error('no ps for the lock in this test'); };
+        cp.execFile = (c, a, o, cb) => {
+          calls.push([c, ...a].join(' '));
+          if (c === 'kill') { killed.push(a[1]); process.stderr.write('TERM ' + a[1] + '\\n'); return process.nextTick(cb, null, '', ''); }
+          if (${!!stuck} && c === '/bin/sh' && a[1].includes('ps -Axo') && killed.length && ++listsAfterKill === 2) {
+            process.stderr.write('CHECK\\n');
+            setInterval(() => {}, 1000);
+            return;
+          }
+          // A held answer is no handle of the event loop: a timer keeps the child alive meanwhile.
+          if (!${!!stuck} && !termed && c === '/bin/sh' && a[1].includes('ps -Axo') && killed.length) { waiting = waiting || setInterval(() => {}, 1000); return held.push(cb); }
+          process.nextTick(cb, null, c === '/bin/sh' ? rows() : '', '');
+        };
+        for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        process.on('exit', () => process.stdout.write('CALLS ' + JSON.stringify(calls)));
+        process.argv = [process.execPath, 'reckon', 'archive', ...${JSON.stringify(argv)}];
+        require(${JSON.stringify(path.join(ROOT, 'bin/archive.js'))});
+        if (process.listenerCount(${JSON.stringify(sig)})) process.on(${JSON.stringify(sig)}, onStop);
+      `;
+      const child = spawn(process.execPath, ['-e', script], { env: { HOME: home, USERPROFILE: home, PATH: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '', err = '', sent = false;
+      const STOP_LINE = /the pass stopped on request: /;
+      child.stdout.on('data', (d) => { out += d; if (sent && child.stderr.isPaused() && STOP_LINE.test(out)) child.stderr.resume(); });
+      child.stderr.on('data', (d) => { err += d; if (!sent && (stuck ? /CHECK/ : /TERM 201/).test(err)) { sent = true; child.stderr.pause(); child.kill(sig); } });
+      const status = await new Promise((res) => {
+        const t = setTimeout(() => { child.kill('SIGKILL'); res('timed out'); }, 30000);
+        // The answer is read once both pipes are closed; a pipe still paused is read from the exit on.
+        child.on('exit', () => child.stderr.resume());
+        child.on('close', (code) => { clearTimeout(t); res(code); });
+      });
+      const [printed, tail] = out.split('CALLS ');
+      let calls = null;
+      try { calls = JSON.parse(tail); } catch { /* reported below */ }
+      const kills = (calls || []).filter((c) => c.startsWith('kill '));
+      let lines = [];
+      try { lines = fs.readFileSync(path.join(home, '.cache', 'reckon', 'actions.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { /* none */ }
+      const name = `archive ${argv.join(' ')}`;
+      if (sent && status === 0 && kills.join(',') === 'kill -TERM 201' && /archived pid 201 .*Back with:/.test(printed)
+        && /the pass stopped on request: 2 more idle session\(s\) were not reached, and nothing was sent to them\./.test(printed)
+        && !/(archived|stop to|not archived,) pid 20[23]|pid 20[23] is still/.test(printed) && lines.length === 1 && lines[0].ok === true && lines[0].info.sessionId === ID(1)
+        && !fs.existsSync(require('../lib/archiveloop').lockFile(home))
+        && fourMB(printed, /#+/) && fourMB(err, /%+/)) {
+        ok(stuck ? `${sig} to \`${name}\` while the next session's check never answers: exit 0 without waiting for that check, the session in flight printed and logged, the other two not signalled, and all 4 MB the child wrote to each of its stdout and stderr pipes before the stop reached the reader`
+          : `${sig} to \`${name}\` in the middle of a settle: exit 0, the session in flight printed and logged, the other two not signalled${argv[0] === '--every' ? ', the lock freed' : ''}, and all 4 MB the child wrote to each of its stdout and stderr pipes before the stop reached the reader`);
+      } else {
+        fail(`\`${name}\` stopped mid-pass${stuck ? ' with a check that never answers' : ''} did something else`, JSON.stringify({ sent, status, printed: printed.replace(/#{64,}/, (m) => `<${m.length} #>`).slice(-2000),
+          err: err.replace(/%{64,}/, (m) => `<${m.length} %>`).slice(-2000), kills, lines: lines.length }));
+      }
+    }
+
+    // 5b. The stop signal twice while session 201 is settled, to a child that adds no handler of its
+    // own for it. The child reports when the pass's AbortSignal fires (reckon's handler ran); the
+    // second signal is sent then, and only after it does the held process list answer. A handler that
+    // ran once and was removed would leave the second signal to end the child.
+    const twice = [];
+    for (const argv of [['--run'], ['--every', '5']]) for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      fs.rmSync(path.join(home, '.cache'), { recursive: true, force: true });
+      const script = `
+        const cp = require('node:child_process');
+        const calls = [], killed = [], held = [];
+        let termed = false, waiting = null;
+        const rows = () => ${JSON.stringify(ps)}.filter((l) => !(termed && killed.some((k) => l.includes(' ' + k + ' 50 ')))).join('\\n');
+        process.stdin.on('data', () => {
+          termed = true;
+          for (const cb of held.splice(0)) process.nextTick(cb, null, rows(), '');
+          clearInterval(waiting);
+          process.stdin.destroy();
+        });
+        Atomics.wait = () => 'timed-out';
+        cp.execFileSync = () => { throw new Error('no ps for the lock in this test'); };
+        cp.execFile = (c, a, o, cb) => {
+          calls.push([c, ...a].join(' '));
+          if (c === 'kill') { killed.push(a[1]); process.stderr.write('TERM ' + a[1] + '\\n'); return process.nextTick(cb, null, '', ''); }
+          if (!termed && c === '/bin/sh' && a[1].includes('ps -Axo') && killed.length) { waiting = waiting || setInterval(() => {}, 1000); return held.push(cb); }
+          process.nextTick(cb, null, c === '/bin/sh' ? rows() : '', '');
+        };
+        for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        const act = require(${JSON.stringify(path.join(ROOT, 'lib/act.js'))}), real = act.archiveIdle;
+        act.archiveIdle = (o) => { if (o && o.signal) o.signal.addEventListener('abort', () => process.stderr.write('ABORTED\\n')); return real(o); };
+        process.on('exit', () => process.stdout.write('CALLS ' + JSON.stringify(calls)));
+        process.argv = [process.execPath, 'reckon', 'archive', ...${JSON.stringify(argv)}];
+        require(${JSON.stringify(path.join(ROOT, 'bin/archive.js'))});
+      `;
+      const child = spawn(process.execPath, ['-e', script], { env: { HOME: home, USERPROFILE: home, PATH: home }, stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '', err = '', sent = 0;
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => {
+        err += d;
+        if (sent === 0 && /TERM 201/.test(err)) { sent = 1; child.kill(sig); }
+        if (sent === 1 && /ABORTED/.test(err)) { sent = 2; child.kill(sig); child.stdin.end('answer\n'); }
+      });
+      child.stdin.on('error', () => { /* the child is gone */ });
+      const status = await new Promise((res) => {
+        const t = setTimeout(() => { child.kill('SIGKILL'); res('timed out'); }, 30000);
+        child.on('close', (code, signal) => { clearTimeout(t); res(code === null ? signal : code); });
+      });
+      const [printed, tail] = out.split('CALLS ');
+      let calls = null;
+      try { calls = JSON.parse(tail); } catch { /* reported below */ }
+      let lines = [];
+      try { lines = fs.readFileSync(path.join(home, '.cache', 'reckon', 'actions.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { /* none */ }
+      twice.push({ argv: argv.join(' '), sig, sent, status, kills: (calls || []).filter((c) => c.startsWith('kill ')).join(','), archived: (printed.match(/archived pid 201 .*Back with:/g) || []).length,
+        stopLine: /the pass stopped on request: 2 more idle session\(s\) were not reached, and nothing was sent to them\./.test(printed),
+        logged: lines.length, loggedOk: lines.length === 1 && lines[0].ok === true && lines[0].info.sessionId === ID(1), lock: fs.existsSync(require('../lib/archiveloop').lockFile(home)), err: err.slice(-400) });
+    }
+    const twiceWrong = twice.filter((x) => !(x.sent === 2 && x.status === 0 && x.kills === 'kill -TERM 201' && x.archived === 1 && x.stopLine && x.loggedOk && !x.lock));
+    if (!twiceWrong.length) ok(`the stop signal sent twice while a session is settled, to a child with no handler of its own for it (${twice.map((x) => `${x.sig} to ${x.argv.split(' ')[0]}`).join(', ')}): exit 0, the session printed and logged once, the other two not signalled, the lock freed`);
+    else fail('a second stop signal changed what a stopped pass does', JSON.stringify(twiceWrong));
+
+    // 5c. The output streams at a stop, with no terminal. Node creates process.stdout and
+    // process.stderr when they are first read; on a terminal that was closed, that first read did not
+    // return (measured by hand in a pseudo-terminal, Node 24 on Darwin 25.6). Here the child records,
+    // in one counter, the first read of each and each stop signal it receives: both reads must come
+    // before the signal. In the cases marked `gone`, this test closes its end of the stdout pipe before
+    // it sends the stop, so every line written after the stop fails with EPIPE: the child must still
+    // exit 0, with nothing on stderr. The child reports on a third pipe, never on stdout or stderr.
+    // `between`: the stop comes after the first pass logged its 3 sessions; otherwise during the
+    // settle of 201, whose process list is held until the signal.
+    const outputs = [];
+    for (const [argv, sig, between, gone] of [[['--every', '5'], 'SIGHUP', false, false], [['--run'], 'SIGHUP', false, false],
+      [['--every', '5'], 'SIGINT', false, true], [['--every', '5'], 'SIGINT', true, true], [['--run'], 'SIGTERM', false, true]]) {
+      fs.rmSync(path.join(home, '.cache'), { recursive: true, force: true });
+      const script = `
+        const fs = require('node:fs'), cp = require('node:child_process');
+        let n = 0;
+        const first = {}, signals = [], killed = [], held = [];
+        for (const name of ['stdout', 'stderr']) {
+          const d = Object.getOwnPropertyDescriptor(process, name);
+          Object.defineProperty(process, name, { configurable: true, enumerable: true, get() { if (!(name in first)) first[name] = ++n; return d.get.call(process); } });
+        }
+        let termed = false, waiting = null;
+        const rows = () => ${JSON.stringify(ps)}.filter((l) => !killed.some((k) => l.includes(' ' + k + ' 50 '))).join('\\n');
+        for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.prependListener(s, () => {
+          signals.push(++n); termed = true;
+          for (const cb of held.splice(0)) process.nextTick(cb, null, rows(), '');
+          clearInterval(waiting);
+        });
+        Atomics.wait = () => 'timed-out';
+        cp.execFileSync = () => { throw new Error('no ps for the lock in this test'); };
+        cp.execFile = (c, a, o, cb) => {
+          if (c === 'kill') { killed.push(a[1]); return process.nextTick(cb, null, '', ''); }
+          if (${!between} && !termed && c === '/bin/sh' && a[1].includes('ps -Axo') && killed.length) {
+            waiting = waiting || setInterval(() => {}, 1000);
+            held.push(cb);
+            return fs.writeSync(3, 'HELD\\n');
+          }
+          process.nextTick(cb, null, c === '/bin/sh' ? rows() : '', '');
+        };
+        for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        process.on('exit', (code) => fs.writeSync(3, 'REPORT ' + JSON.stringify({ first, signals, code }) + '\\n'));
+        process.argv = [process.execPath, 'reckon', 'archive', ...${JSON.stringify(argv)}];
+        require(${JSON.stringify(path.join(ROOT, 'bin/archive.js'))});
+      `;
+      const child = spawn(process.execPath, ['-e', script], { env: { HOME: home, USERPROFILE: home, PATH: home }, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+      let out = '', err = '', side = '', sent = false;
+      const logLines = () => { try { return fs.readFileSync(path.join(home, '.cache', 'reckon', 'actions.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+      const send = () => {
+        if (sent) return;
+        sent = true;
+        if (!gone) { child.kill(sig); return; }
+        child.stdout.once('close', () => child.kill(sig));
+        child.stdout.destroy();
+      };
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => { err += d; });
+      child.stdio[3].on('data', (d) => { side += d; if (!between && /HELD/.test(side)) send(); });
+      // Between passes: the stop is sent once the first pass logged all 3 sessions.
+      const poll = between ? setInterval(() => { if (logLines().length >= 3) { clearInterval(poll); send(); } }, 20) : null;
+      const status = await new Promise((res) => {
+        const t = setTimeout(() => { child.kill('SIGKILL'); res('timed out'); }, 30000);
+        child.on('close', (code, signal) => { clearTimeout(t); clearInterval(poll); res(code === null ? signal : code); });
+      });
+      let report = null;
+      try { report = JSON.parse(side.split('REPORT ')[1]); } catch { /* reported below */ }
+      const lines = logLines();
+      outputs.push({ argv: argv.join(' '), sig, between, gone, sent, status, report, err: err.slice(-600),
+        logged201: lines.filter((l) => l.info && l.info.sessionId === ID(1)).length, lock: fs.existsSync(require('../lib/archiveloop').lockFile(home)) });
+    }
+    const outWrong = outputs.filter((x) => !(x.sent && x.status === 0 && x.err === '' && x.report && x.report.code === 0 && x.report.signals.length === 1
+      && x.report.first.stdout < x.report.signals[0] && x.report.first.stderr < x.report.signals[0] && x.logged201 === 1 && !x.lock));
+    if (!outWrong.length) {
+      ok(`process.stdout and process.stderr are both first read before the stop signal arrives, and the stop exits 0 with nothing on stderr, also when the reader of stdout is gone (${outputs.map((x) => `${x.sig} to ${x.argv.split(' ')[0]} ${x.between ? 'between passes' : 'during a settle'}${x.gone ? ', reader gone' : ''}`).join('; ')}); 201 logged once, no lock file left`);
+    } else fail('a stop read an output stream for the first time after the signal, or did not exit 0 cleanly when the reader of stdout was gone', JSON.stringify(outWrong));
+
+    // 6. The stop line, by how far the pass got: a fake engine returns each result at once.
+    const S = (pid, idle) => ({ pid, sessionId: ID(pid), cwd: path.join(home, 'p'), entrypoint: 'orca', archive: idle, mb: 300, proof: 'idle', why: idle ? null : 'busy' });
+    const R = (pid) => ({ pid, ok: true, exitOk: true, cwd: path.join(home, 'p'), freedKB: 1024, resume: 'claude --resume x' });
+    const three = [S(201, true), S(202, true), S(203, true)];
+    const stopLines = (result) => {
+      const script = `
+        const cp = require('node:child_process');
+        for (const k of ['execFile', 'execFileSync', 'spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        require(${JSON.stringify(path.join(ROOT, 'lib/act.js'))}).archiveIdle = async () => (${JSON.stringify({ ok: true, ran: true, idleS: 900, ...result })});
+        process.argv = [process.execPath, 'reckon', 'archive', '--run'];
+        require(${JSON.stringify(path.join(ROOT, 'bin/archive.js'))});
+      `;
+      const r = require('node:child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000, env: { HOME: home, USERPROFILE: home, PATH: home } });
+      const all = String(r.stdout || '').split('\n').filter(Boolean);
+      return { status: r.status, lines: all.filter((l) => /stop/.test(l)), all, err: String(r.stderr || '') };
+    };
+    const stamped = (t) => new RegExp(`^\\[\\d\\d:\\d\\d:\\d\\d\\] ${t.replace(/[.()]/g, (c) => `\\${c}`)}$`);
+    const NOT_JUDGED_LINE = 'a stop was asked while the sessions were being read: none was judged, and nothing was sent to any session.';
+    // A pass the stop reached while the sessions were being read prints that one line and nothing else.
+    const nj = stopLines({ sessions: [], results: [], stopped: true, notJudged: true });
+    if (nj.status === 0 && nj.all.length === 1 && stamped(NOT_JUDGED_LINE).test(nj.all[0])) ok(`a pass that returns notJudged prints exactly one line, "${NOT_JUDGED_LINE}", and --run exits 0`);
+    else fail('a pass that returns notJudged printed something else', JSON.stringify(nj));
+    const stopCases = [
+      ['one of 3 reached', { sessions: three, results: [R(201)], stopped: true, notReached: 2 }, 'the pass stopped on request: 2 more idle session(s) were not reached, and nothing was sent to them.'],
+      ['one of 3 reached and refused', { sessions: three, results: [{ ...S(201, true), ok: false, refused: 'its conversation was written 1 min ago.' }], stopped: true, notReached: 2 }, 'the pass stopped on request: 2 more idle session(s) were not reached, and nothing was sent to them.'],
+      ['none of 3 reached', { sessions: three, results: [], stopped: true, notReached: 3 },'the pass stopped on request before it reached any idle session: 3 idle session(s) were not reached, and nothing was sent to them.'],
+      ['every idle one reached', { sessions: [S(201, true), S(202, false)], results: [R(201)], stopped: true, notReached: 0 }, 'a stop was asked before the pass ended; it had already reached every idle session, so none was left unreached.'],
+      ['no idle session', { sessions: [S(202, false)], results: [], stopped: true, notReached: 0 }, 'a stop was asked before the pass ended; it found no idle session, so none was left unreached.'],
+      ['not stopped', { sessions: three, results: [R(201), R(202), R(203)] }, null],
+    ].map(([what, result, want]) => [what, stopLines(result), want]);
+    const wrongStop = stopCases.filter(([, r, want]) => !(r.status === 0 && (want ? r.lines.length === 1 && stamped(want).test(r.lines[0]) : !r.lines.length)));
+    if (!wrongStop.length) ok(`a stopped pass prints one stop line that says how far it got, a session refused at its check counting as reached, and a pass not stopped prints none (${stopCases.length} cases)`);
+    else fail('the stop line is missing, doubled or wrong', JSON.stringify(wrongStop));
+
+    // 7. The stop cuts a real command short while the sessions are read: the pass's first ps (mode
+    // ps), or the survey's lsof (mode lsof, the sessions then have child processes). That command is
+    // a real shell line in the child's own process group: it prints a row, creates a marker file and
+    // waits, 600 turns of a 1 s sleep at most, so a suite killed here leaves no shell that loops for
+    // ever. The signal goes to the whole group once the marker exists, as a ctrl+c would.
+    const children = PIDS.map((pid) => ` 1000 ${pid + 100} ${pid} 0.0 02:00:00 ${lstart} ?? /x/node`);
+    const realCut = (argv, sig, mode) => new Promise((resolve) => {
+      fs.rmSync(path.join(home, '.cache'), { recursive: true, force: true });
+      const mark = path.join(home, 'printed');
+      fs.rmSync(mark, { force: true });
+      const rows = mode === 'lsof' ? [...ps, ...children] : ps;
+      const script = `
+        const cp = require('node:child_process');
+        const real = cp.execFile, calls = [];
+        let psN = 0, lsofN = 0;
+        const cut = (row, o, cb) => real('/bin/sh', ['-c', "{ printf '%s\\\\n' " + JSON.stringify(row) + "; : > " + ${JSON.stringify(JSON.stringify(mark))} + "; i=0; while [ $i -lt 600 ]; do /bin/sleep 1; i=$((i + 1)); done; } | /bin/cat"], o, cb);
+        Atomics.wait = () => 'timed-out';
+        cp.execFileSync = () => { throw new Error('no ps for the lock in this test'); };
+        cp.execFile = (c, a, o, cb) => {
+          calls.push([c, ...a].join(' '));
+          if (c === '/bin/sh' && a[1].includes('ps -Axo')) {
+            if (++psN === 1 && ${mode === 'ps'}) return cut(${JSON.stringify(rows[0])}, o, cb);
+            return process.nextTick(cb, null, ${JSON.stringify(rows.join('\n') + '\n')}, '');
+          }
+          if (c === '/bin/sh' && a[1].includes('lsof') && ++lsofN === 1 && ${mode === 'lsof'}) return cut('COMMAND PID', o, cb);
+          if (c === 'ps') return process.nextTick(cb, null, a[3].split(',').map((p) => p + ' /x/node mcp-server-x').join('\\n'), '');
+          process.nextTick(cb, null, '', '');
+        };
+        for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        process.on('exit', () => process.stderr.write('CALLS ' + JSON.stringify(calls)));
+        process.argv = [process.execPath, 'reckon', 'archive', ...${JSON.stringify(argv)}];
+        require(${JSON.stringify(path.join(ROOT, 'bin/archive.js'))});
+      `;
+      const child = spawn(process.execPath, ['-e', script], { detached: true, env: { HOME: home, USERPROFILE: home, PATH: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '', err = '', sent = false;
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => { err += d; });
+      const poll = setInterval(() => { if (!sent && fs.existsSync(mark)) { sent = true; try { process.kill(-child.pid, sig); } catch { /* gone */ } } }, 20);
+      // Generous: it bounds a check that failed, not the one that passes.
+      const limit = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }, 60000);
+      child.on('close', (status) => {
+        clearInterval(poll); clearTimeout(limit);
+        let calls = null;
+        try { calls = JSON.parse(err.split('CALLS ')[1]); } catch { /* reported below */ }
+        resolve({ argv, sig, mode, sent, status, lines: out.split('\n').filter(Boolean), calls, log: fs.existsSync(path.join(home, '.cache', 'reckon', 'actions.log')), err: err.slice(-600) });
+      });
+    });
+    const cuts = [];
+    for (const [argv, sig, mode] of [[['--run'], 'SIGINT', 'ps'], [['--run'], 'SIGTERM', 'lsof'], [['--every', '5'], 'SIGHUP', 'ps'], [['--every', '5'], 'SIGINT', 'lsof']]) cuts.push(await realCut(argv, sig, mode));
+    const wrongCut = cuts.filter((x) => {
+      const rest = x.argv[0] === '--every' ? x.lines.slice(1) : x.lines;
+      const started = x.argv[0] !== '--every' || /archiving Claude Code sessions idle 15 min or more, every 5 min/.test(x.lines[0] || '');
+      return !(x.sent && x.status === 0 && started && rest.length === 1 && stamped(NOT_JUDGED_LINE).test(rest[0]) && x.calls && !x.calls.some((c) => c.startsWith('kill')) && !x.log);
+    });
+    if (!wrongCut.length) ok(`a stop that cuts the first ps or the survey's lsof short (${cuts.map((x) => `${x.sig} to ${x.argv[0]} during ${x.mode}`).join(', ')}): exactly one line, "${NOT_JUDGED_LINE}", no kill, no actions.log line, exit 0`);
+    else fail('a stop that cut a command short while the sessions were read did something else', JSON.stringify(wrongCut));
+
+    // 8. reckon watch --pet prints one archive line for a pass that returns notJudged. The child
+    // replaces the archive loop to get its onResult, and the pet's start, before watch runs.
+    {
+      const script = `
+        const cp = require('node:child_process');
+        cp.execFile = (c, a, o, cb) => process.nextTick(typeof o === 'function' ? o : cb, new Error('no command in this test'), '', '');
+        for (const k of ['execFileSync', 'spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        let onResult = null;
+        require(${JSON.stringify(path.join(ROOT, 'lib/archiveloop.js'))}).start = (o) => { onResult = o.onResult; return { stop: async () => {} }; };
+        require(${JSON.stringify(path.join(ROOT, 'lib/platform'))}).startPet = async () => null;
+        const log = console.log, said = [];
+        console.log = (...a) => said.push(a.join(' '));
+        require(${JSON.stringify(path.join(ROOT, 'lib/watch.js'))}).main(['--pet', '--no-notify']).then(() => {
+          const from = said.length;
+          onResult({ ok: true, ran: true, idleS: 900, sessions: [], results: [], stopped: true, notJudged: true });
+          log('SAID ' + JSON.stringify(said.slice(from)));
+          process.exit(0);
+        });
+      `;
+      const r = require('node:child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000, env: { HOME: home, USERPROFILE: home, PATH: home } });
+      let said = null;
+      try { said = JSON.parse(String(r.stdout).split('SAID ')[1]); } catch { /* reported below */ }
+      if (said && said.length === 1 && said[0] === `  archive  ${NOT_JUDGED_LINE}`) ok(`reckon watch --pet prints exactly one archive line for a pass that returns notJudged: "${NOT_JUDGED_LINE}"`);
+      else fail('reckon watch --pet printed something else for a pass that returns notJudged', JSON.stringify({ said, status: r.status, err: String(r.stderr).slice(-600) }));
+    }
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}
+
+// lib/sh.js: a command that a signal Node did not send ended (a ctrl+c reaches the whole foreground
+// process group, so the archiver's ps too) keeps base's ok, out and erro and gets `cut: true`. The
+// child has its own process group; its shell line prints, waits (600 turns of a 1 s sleep at most, so
+// a suite killed here leaves no shell that loops for ever), and prints again. The group gets SIGINT,
+// SIGTERM or SIGHUP once the first print is on its way, as the marker file shows; the child itself
+// ignores all three.
+async function commandCutShort() {
+  if (process.env.RECKON_CHECK_CHILD) { ok('(the cut-short command runs once, in the parent suite)'); return; }
+  if (process.platform === 'win32') { ok('(no process group to signal here: skipped)'); return; }
+  const os = require('node:os');
+  const { spawn } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-cut-short-'));
+  const inChild = (line, sig = 'SIGINT') => new Promise((resolve) => {
+    const script = `
+      for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => {});
+      require(${JSON.stringify(path.join(ROOT, 'lib/sh.js'))}).sh(${JSON.stringify(line)}, { timeout: 600000 })
+        .then((r) => { process.stdout.write(JSON.stringify(r)); process.exit(0); });
+    `;
+    const child = spawn(process.execPath, ['-e', script], { detached: true, stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin' } });
+    let out = '', signalled = false;
+    child.stdout.on('data', (d) => { out += d; });
+    const mark = path.join(dir, 'printed');
+    const poll = setInterval(() => {
+      if (signalled || !fs.existsSync(mark)) return;
+      signalled = true;
+      try { process.kill(-child.pid, sig); } catch { /* already gone */ }
+    }, 50);
+    // Generous: it bounds a check that failed, not the one that passes.
+    const limit = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }, 120000);
+    child.on('close', (code, sig) => {
+      // The child answers only once its shell's output is closed, so nothing of its group is left.
+      clearInterval(poll); clearTimeout(limit);
+      let r = null;
+      try { r = JSON.parse(out); } catch { /* reported below */ }
+      resolve({ r, signalled, code, sig });
+    });
+  });
+  try {
+    const mark = JSON.stringify(path.join(dir, 'printed'));
+    const cuts = [];
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      cuts.push([sig, await inChild(`printf 'row-1\\n'; : > ${mark}; i=0; while [ $i -lt 600 ]; do sleep 1; i=$((i + 1)); done; printf 'row-2\\n'`, sig)]);
+      fs.rmSync(path.join(dir, 'printed'), { force: true });
+    }
+    const uncut = cuts.filter(([, c]) => !(c.signalled && c.r && c.r.ok === true && c.r.out === 'row-1\n' && c.r.cut === true));
+    if (!uncut.length) ok('a shell line cut short by SIGINT, SIGTERM or SIGHUP to its process group after it printed a row keeps that row (ok:true, as in base) and is marked cut:true');
+    else fail('a command cut short by a signal lost its row or was not marked cut', JSON.stringify(uncut));
+    const own = await inChild(`printf 'row-1\\n'; exit 3`);
+    if (!own.signalled && own.r && own.r.ok === true && own.r.out === 'row-1\n' && !('cut' in own.r)) ok('a command that exits non-zero on its own after printing still counts as an answer (ok:true, no cut), as lsof does');
+    else fail('a command that exited non-zero on its own lost its output', JSON.stringify(own));
+    // /bin/sh outlives a last command that a signal ended, and exits 128 + its number (130 for
+    // SIGINT, 143 for SIGTERM, 129 for SIGHUP). Here that command signals itself, so no group and no
+    // timing are involved. A shell line that exits 128 on its own names no signal.
+    const sh = require('../lib/sh');
+    const relayed = [];
+    for (const [sig, code] of [['INT', 130], ['TERM', 143], ['HUP', 129]]) relayed.push([code, await sh.sh(`printf 'row-1\\n'; /bin/sh -c 'kill -${sig} $$'`)]);
+    const own128 = await sh.sh(`printf 'row-1\\n'; exit 128`);
+    const direct = await sh.run('/bin/sh', ['-c', `printf 'row-1\\n'; exit 130`]);
+    if (relayed.every(([, r]) => r.ok === true && r.out === 'row-1\n' && r.cut === true) && own128.ok === true && own128.out === 'row-1\n' && !('cut' in own128)
+      && direct.ok === true && direct.out === 'row-1\n' && !('cut' in direct)) {
+      ok('a shell line whose last command died by SIGINT, SIGTERM or SIGHUP after a row was printed (exit 130, 143, 129) keeps the row and is marked cut:true; a shell line that exits 128 on its own, and a command run without the shell that exits 130 on its own, keep their answer, unmarked');
+    } else fail('exit 128 + a signal number was judged wrong', JSON.stringify({ relayed, own128, direct }));
+    // Node's own timeout (it sends SIGTERM and sets killed) after a row, with and without the shell,
+    // and a maxBuffer overflow: base's answer, the output kept, no cut. The timeout grows until the
+    // row was printed before it, so a slow machine only makes this take longer.
+    const timedOut = [];
+    for (const shell of [true, false]) {
+      const line = `printf 'early\\n'; exec /bin/sleep 600`;
+      let r = null;
+      for (let ms = 300; ms <= 40000 && !(r && r.out); ms *= 2) r = shell ? await sh.sh(line, { timeout: ms }) : await sh.run('/bin/sh', ['-c', line], { timeout: ms });
+      timedOut.push(r);
+    }
+    const overflow = [await sh.sh('yes | head -c 100000', { maxBuffer: 1000 }), await sh.run('/bin/sh', ['-c', 'yes | head -c 100000'], { maxBuffer: 1000 })];
+    if (timedOut.every((r) => r && r.ok === true && r.out === 'early\n' && !('cut' in r)) && overflow.every((r) => r.ok === true && r.out.length === 1000 && !('cut' in r))) {
+      ok("a command that Node's own timeout ended after it printed a row, with and without the shell, keeps that row (ok:true, as in base), unmarked; so does one whose output passed maxBuffer");
+    } else fail("Node's own timeout or maxBuffer was judged as a signal from outside, or lost the output", JSON.stringify({ timedOut, overflow: overflow.map((r) => ({ ...r, out: r.out.length })) }));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+// lib/sh.js run() against a fake execFile, in a child: for each answer a command can give, ok, out
+// and erro are what base's rule (written out below) gives, and `cut: true` is there only where a
+// signal Node did not send ended the command. Then two callers that count lines of a command a
+// signal ended: hardlinkRatio and repos.one get base's counts.
+async function commandResults() {
+  const os = require('node:os');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-sh-results-'));
+  try {
+    const E = (o) => ({ message: 'Command failed', killed: false, signal: null, code: null, ...o });
+    // [what, through the shell, err, stdout, stderr, cut]
+    const rows = [
+      ['no error', false, null, 'a\n', '', false],
+      ['exit 3 after a row', true, E({ code: 3 }), 'row\n', 'warn', false],
+      ['exit 1, nothing printed', false, E({ code: 1 }), '', 'no such file', false],
+      ['SIGINT after a row', true, E({ signal: 'SIGINT' }), 'row\n', '', true],
+      ['SIGINT before any row', true, E({ signal: 'SIGINT' }), '', '', true],
+      ['SIGTERM after a row, no shell', false, E({ signal: 'SIGTERM' }), 'row\n', '', true],
+      ["Node's timeout after a row", true, E({ killed: true, signal: 'SIGTERM' }), 'row\n', '', false],
+      ["Node's timeout after a row, no shell", false, E({ killed: true, signal: 'SIGTERM' }), 'row\n', '', false],
+      ['maxBuffer', true, E({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', message: 'stdout maxBuffer length exceeded' }), 'row\n', '', false],
+      ['shell exit 130 after a row', true, E({ code: 130 }), 'row\n', '', true],
+      ['shell exit 143, nothing printed', true, E({ code: 143 }), '', 'x', true],
+      ['shell exit 129 after a row', true, E({ code: 129 }), 'row\n', '', true],
+      ['shell exit 128 after a row', true, E({ code: 128 }), 'row\n', '', false],
+      ['exit 130 without the shell', false, E({ code: 130 }), 'row\n', '', false],
+      // 131 and 137 are 128 + SIGQUIT and 128 + SIGKILL. No signal has the number 32 or 127
+      // (node:os constants.signals on Darwin 25.6, Node 24), so 160 and 255 name none.
+      ['shell exit 131 after a row', true, E({ code: 131 }), 'row\n', '', true],
+      ['shell exit 137 after a row', true, E({ code: 137 }), 'row\n', '', true],
+      ['shell exit 160 after a row', true, E({ code: 160 }), 'row\n', '', false],
+      ['shell exit 255 after a row', true, E({ code: 255 }), 'row\n', '', false],
+    ];
+    const lines = (n) => Array.from({ length: n }, (_, i) => `/t/f${i}`).join('\n') + '\n';
+    const script = `
+      const cp = require('node:child_process');
+      const rows = ${JSON.stringify(rows)};
+      let i = 0, phase = 'rows';
+      const sig = (signal, out) => [Object.assign(new Error('Command failed'), { killed: false, signal, code: null }), out, ''];
+      cp.execFile = (c, a, o, cb) => {
+        if (phase === 'rows') { const [, , err, out, errOut] = rows[i++]; return process.nextTick(cb, err && Object.assign(new Error(err.message), err), out, errOut); }
+        // find: 10 files, and the -links +1 call prints 6 of them before SIGTERM ends it.
+        if (c === 'find') return process.nextTick(cb, ...(a.includes('-links') ? sig('SIGTERM', ${JSON.stringify(lines(6))}) : [null, ${JSON.stringify(lines(10))}, '']));
+        // git: status prints 3 lines before SIGTERM, stash list 1 line before SIGINT.
+        if (c === 'git' && a.includes('--is-inside-work-tree')) return process.nextTick(cb, null, 'true\\n', '');
+        if (c === 'git' && a.includes('status')) return process.nextTick(cb, ...sig('SIGTERM', ' M a\\n M b\\n?? c\\n'));
+        if (c === 'git' && a.includes('stash')) return process.nextTick(cb, ...sig('SIGINT', 'stash@{0}: WIP on main\\n'));
+        process.nextTick(cb, Object.assign(new Error('no such command in this test'), { code: 1 }), '', '');
+      };
+      for (const k of ['execFileSync', 'spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      const sh = require(${JSON.stringify(path.join(ROOT, 'lib/sh.js'))});
+      (async () => {
+        const got = [];
+        for (const [, shell] of rows) got.push(shell ? await sh.sh('x') : await sh.run('x', []));
+        phase = 'callers';
+        const hl = await require(${JSON.stringify(path.join(ROOT, 'lib/platform/darwin.js'))}).hardlinkRatio('/t');
+        const r = await require(${JSON.stringify(path.join(ROOT, 'lib/repos.js'))}).one(${JSON.stringify(path.join(home, 'nowhere'))}, 'p', 30);
+        process.stdout.write(JSON.stringify({ got, hl, repo: r && { dirtyCount: r.dirtyCount, stashes: r.stashes } }));
+      })();
+    `;
+    const r = require('node:child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000, env: { HOME: home, USERPROFILE: home, PATH: home } });
+    let res = null;
+    try { res = JSON.parse(r.stdout); } catch { fail('the fake execFile child gave no answer', String(r.stderr).slice(-800)); return; }
+    const base = (err, out, errOut) => (err && !out ? { ok: false, out: '', erro: (errOut || err.message || '').trim().slice(0, 400) }
+      : { ok: true, out: String(out), erro: err ? (errOut || '').trim().slice(0, 200) : null });
+    const sorted = (o) => JSON.stringify(o, Object.keys(o).sort());
+    const wrong = rows.map(([what, , err, out, errOut, cut], k) => ({ what, want: { ...base(err, out, errOut), ...(cut ? { cut: true } : {}) }, got: res.got[k] }))
+      .filter((x) => !x.got || sorted(x.got) !== sorted(x.want));
+    if (!wrong.length) ok(`run() gives base's ok, out and erro for ${rows.length} kinds of answer, and cut:true only for the ${rows.filter((x) => x[5]).length} a signal Node did not send ended, shell exits 131 and 137 among them (not Node's timeout, not maxBuffer, not a shell exit 128, 160 or 255, not exit 130 without the shell)`);
+    else fail("run() differs from base's ok/out/erro or marks cut wrongly", JSON.stringify(wrong));
+    if (sorted(res.hl || {}) === sorted({ files: 10, withHardlink: 6, ratio: 0.6, suspect: true })) ok('hardlinkRatio counts the 6 hard-linked files that a find ended by SIGTERM printed, as base does: 6 of 10, suspect');
+    else fail('hardlinkRatio counts a find that a signal ended differently from base', JSON.stringify(res.hl));
+    if (res.repo && res.repo.dirtyCount === 3 && res.repo.stashes === 1) ok('repos.one counts the 3 uncommitted files and 1 stash that git printed before a signal ended it, as base does');
+    else fail('repos.one counts git output that a signal ended differently from base', JSON.stringify(res.repo));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}
+
+// The readers of lib/platform/darwin.js, against a fake execFile in a child. Called as before
+// (no option), they give base's answer for a command a signal ended: rows printed before SIGINT,
+// or before the shell exited 130, are read like the same rows with no error. With
+// `cutIsNoReading: true` that output is no reading: processList [], listeningPorts and
+// processArgs null. watch.js sampleCheap, which passes no option, adds the cut ps to the leak
+// series as it adds a clean one.
+async function cutReaders() {
+  const os = require('node:os');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-cut-readers-'));
+  try {
+    const when = new Date(Math.floor((Date.now() - 3600000) / 1000) * 1000).toString().split(' ').slice(0, 5);
+    const lstart = `${when[0]} ${when[1]} ${when[2]} ${when[4]} ${when[3]}`;
+    // how: null (no error), 'SIGINT' (the signal ended the command) or 130 (the shell exited 130).
+    const read = (how) => {
+      const script = `
+        const cp = require('node:child_process');
+        const how = ${JSON.stringify(how)};
+        const err = how === null ? null : Object.assign(new Error('Command failed'), how === 130 ? { killed: false, signal: null, code: 130 } : { killed: false, signal: how, code: null });
+        cp.execFile = (c, a, o, cb) => {
+          const line = [c, ...a].join(' ');
+          if (/ps -Axo/.test(line)) return process.nextTick(cb, err, ${JSON.stringify(` 512000 201 1 0.1 01:00:00 ${lstart} ?? /Applications/Foo.app/Contents/MacOS/Foo\n`)}, '');
+          if (/lsof/.test(line)) return process.nextTick(cb, err, 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\\nnode 301 me 20u IPv4 0x1 0t0 TCP 127.0.0.1:3000 (LISTEN)\\n', '');
+          if (c === 'ps') return process.nextTick(cb, err, '301 /x/node mcp-server-x\\n', '');
+          process.nextTick(cb, Object.assign(new Error('no such command in this test'), { code: 1 }), '', '');
+        };
+        for (const k of ['execFileSync', 'spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        const d = require(${JSON.stringify(path.join(ROOT, 'lib/platform/darwin.js'))});
+        const watch = require(${JSON.stringify(path.join(ROOT, 'lib/watch.js'))}), leak = require(${JSON.stringify(path.join(ROOT, 'lib/leak.js'))});
+        (async () => {
+          const plain = { list: (await d.processList()).map((p) => p.pid), ports: await d.listeningPorts(), args: await d.processArgs([301]) };
+          const opt = { cutIsNoReading: true };
+          const withOption = { list: (await d.processList(opt)).map((p) => p.pid), ports: await d.listeningPorts(opt), args: await d.processArgs([301], opt) };
+          // The leak sample: one earlier point of Foo, ten minutes ago; this reading adds the second.
+          const now = Date.now(), series = leak.emptySeries();
+          series.map.set('Foo', [{ t: now - 600000, mb: 480 }]); series.lastT = now - 600000;
+          const recorded = [];
+          await watch.sampleCheap(Object.assign([], { recordFamilies: (x) => recorded.push(Object.keys(x.fam)) }), now, { series, dir: ${JSON.stringify(home)} });
+          const sample = { foo: (series.map.get('Foo') || []).map((p) => Math.round(p.mb)), recorded };
+          process.stdout.write(JSON.stringify({ plain, withOption, sample }));
+        })();
+      `;
+      const r = require('node:child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000, env: { HOME: home, USERPROFILE: home, PATH: home } });
+      try { return JSON.parse(r.stdout); } catch { return { stderr: String(r.stderr).slice(-800) }; }
+    };
+    const clean = read(null), sigint = read('SIGINT'), exit130 = read(130);
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const cleanRead = clean.plain && same(clean.plain.list, [201]) && same(clean.plain.ports, [{ pid: 301, port: 3000 }]) && /mcp-server-x/.test((clean.plain.args || {})[301] || '')
+      && same(clean.withOption, clean.plain);
+    if (cleanRead && same(sigint.plain, clean.plain) && same(exit130.plain, clean.plain)) {
+      ok("called with no option, processList, listeningPorts and processArgs give base's answer for a command that SIGINT ended after printing, and for a shell that exited 130 after printing: the rows are read as with no error");
+    } else fail("a reader called with no option did not give base's answer for a command a signal ended", JSON.stringify({ clean, sigint, exit130 }));
+    // processArgs runs ps without the shell, so an exit 130 there is ps's own code, not a signal (lib/sh.js).
+    if (cleanRead && sigint.withOption && same(sigint.withOption, { list: [], ports: null, args: null })
+      && exit130.withOption && same(exit130.withOption.list, []) && exit130.withOption.ports === null && same(exit130.withOption.args, clean.plain.args)) {
+      ok('with { cutIsNoReading: true }, the same output is no reading: after SIGINT processList [], listeningPorts null, processArgs null; after a shell exit 130 processList [] and listeningPorts null (processArgs runs ps without the shell, so its exit 130 is no signal and is read)');
+    } else fail('a reader given cutIsNoReading read output from a command a signal ended', JSON.stringify({ clean: clean.withOption, sigint: sigint.withOption, exit130: exit130.withOption }));
+    if (clean.sample && same(clean.sample.foo, [480, 500]) && same(clean.sample.recorded, [['Foo']]) && same(sigint.sample, clean.sample) && same(exit130.sample, clean.sample)) {
+      ok("watch.js sampleCheap adds a ps that SIGINT or a shell exit 130 ended to the leak series as base does: Foo gets its second point, 500 MB, and the families are recorded");
+    } else fail("watch.js sampleCheap read a ps a signal ended differently from base", JSON.stringify({ clean: clean.sample, sigint: sigint.sample, exit130: exit130.sample }));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}
+
+// The archiver's own readings pass `cutIsNoReading: true`: lib/act.js createEngine's default
+// processList, and lib/archive.js defaultProbe's argsOf and ports. One idle claude session, pid 201,
+// with one child process (records and conversation in a temporary HOME) and a real engine with its
+// default readers, against a fake execFile in a child; no stop is asked. In each cut case a command
+// ends by SIGINT, not sent by Node, after printing rows. With every command clean the pass sends
+// kill -TERM 201. With every ps -Axo cut, the pass refuses; with the child's ps -o or the lsof cut,
+// the session is not judged idle; with the pass's second ps -Axo (the check right before the signal)
+// cut, with rows that list 201 or rows that leave it out, 201 is refused because the process list
+// could not be read. In those five nothing is sent. With every ps -Axo after the kill cut, with rows
+// that leave 201 out, the pass reports 201 still running and logs it so. That settle lasts its full
+// 5 s: the 'archive-ai-session' settle in lib/act.js waits 5000 ms, and settleMs does not change it.
+async function cutOnArchiverPath() {
+  const os = require('node:os');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-cut-archiver-'));
+  try {
+    const aitools = require('../lib/aitools');
+    const ID = '0e7ddf50-913c-4453-aba4-0c768c440001';
+    const start = new Date(Math.floor((Date.now() - 2 * 3600000) / 1000) * 1000);
+    const two = (n) => String(n).padStart(2, '0');
+    const [wd, mon] = start.toString().split(' ');
+    const lstart = `${wd} ${mon} ${two(start.getDate())} ${two(start.getHours())}:${two(start.getMinutes())}:${two(start.getSeconds())} ${start.getFullYear()}`;
+    const cwd = path.join(home, 'p1');
+    fs.mkdirSync(path.join(home, '.claude', 'sessions'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', 'sessions', '201.json'), JSON.stringify({ pid: 201, sessionId: ID, cwd, kind: 'interactive', entrypoint: 'orca', status: 'idle', startedAt: start.getTime() + 900 }));
+    const dir = aitools.projectDir(home, cwd);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${ID}.jsonl`), '{}\n');
+    const old = (Date.now() - 3600000) / 1000;
+    fs.utimesSync(path.join(dir, `${ID}.jsonl`), old, old);
+    const rows = [` 307200 201 50 0.1 02:00:00 ${lstart} ?? /x/.local/bin/claude`, ` 1000 301 201 0.0 02:00:00 ${lstart} ?? /x/node`].join('\n') + '\n';
+    const pass = (cut) => {
+      const script = `
+        const cp = require('node:child_process');
+        const cut = ${JSON.stringify(cut)}, sent = [], logged = [];
+        const sigint = Object.assign(new Error('Command failed'), { killed: false, signal: 'SIGINT', code: null });
+        const all = ${JSON.stringify(rows)}, childOnly = ${JSON.stringify(rows.split('\n')[1] + '\n')};
+        let killed = false, nps = 0;
+        cp.execFile = (c, a, o, cb) => {
+          if (typeof o === 'function') cb = o;
+          const line = [c, ...a].join(' ');
+          if (c === 'kill') { sent.push(line); killed = true; return process.nextTick(cb, null, '', ''); }
+          // After the kill only the child is listed. 'settle' cuts every ps -Axo after the kill;
+          // 'check with 201' and 'check without 201' cut the second one, the check before the signal.
+          if (/ps -Axo/.test(line)) {
+            nps++;
+            const check = nps === 2 && /^check/.test(cut || '');
+            const cutNow = cut === 'ps' || (cut === 'settle' && killed) || check;
+            return process.nextTick(cb, cutNow ? sigint : null, killed || (check && cut === 'check without 201') ? childOnly : all, '');
+          }
+          if (/lsof/.test(line)) return process.nextTick(cb, cut === 'lsof' ? sigint : null, 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\\n', '');
+          if (c === 'ps') return process.nextTick(cb, cut === 'ps -o' ? sigint : null, '301 /x/node mcp-server-x\\n', '');
+          process.nextTick(cb, Object.assign(new Error('no such command in this test'), { code: 1 }), '', '');
+        };
+        for (const k of ['execFileSync', 'spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        const act = require(${JSON.stringify(path.join(ROOT, 'lib/act.js'))});
+        const engine = act.createEngine({ selfPid: 900, log: { append: (e) => { logged.push(e); return true; }, read: () => [] }, memoryStats: async () => null, memoryPressure: async () => null });
+        engine.archiveIdle({ idleS: 15 * 60, run: true }).then((r) => process.stdout.write(JSON.stringify({ sent, refused: r.refused || null,
+          why: (r.sessions || []).map((s) => s.why), results: (r.results || []).length, nps,
+          res: (r.results || []).map((x) => ({ pid: x.pid, ok: x.ok, refused: x.refused || null, stillAlive: x.stillAlive, freedKB: x.freedKB })),
+          logged: logged.map((e) => ({ ok: e.ok, gone: e.gone, refused: e.refused || null })) })));
+      `;
+      const r = require('node:child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 60000, env: { HOME: home, USERPROFILE: home, PATH: home } });
+      try { return JSON.parse(r.stdout); } catch { return { stderr: String(r.stderr).slice(-800) }; }
+    };
+    const clean = pass(null), ps = pass('ps'), args = pass('ps -o'), lsof = pass('lsof');
+    const nothing = (x) => Array.isArray(x.sent) && !x.sent.length && x.results === 0;
+    if (clean.sent && clean.sent.join(',') === 'kill -TERM 201' && clean.results === 1) ok('with every command clean, the engine\'s default readers judge the session with one tool child idle: kill -TERM 201');
+    else fail('the clean pass did not archive the idle session, so the cut cases below prove nothing', JSON.stringify(clean));
+    if (nothing(ps) && /process list could not be read/.test(ps.refused || '')) ok('the engine\'s default processList reads a ps that SIGINT ended as no reading: the pass refuses, nothing sent');
+    else fail('the engine read a ps that a signal cut short (lib/act.js createEngine processList)', JSON.stringify(ps));
+    if (nothing(args) && args.why.length === 1 && /command lines of its 1 child process could not be read/.test(args.why[0] || '')) ok('the archiver\'s probe reads a ps -o (argsOf) that SIGINT ended as no reading: the session is not judged idle, nothing sent');
+    else fail('the archiver read command lines from a ps -o that a signal cut short (lib/archive.js defaultProbe argsOf)', JSON.stringify(args));
+    if (nothing(lsof) && lsof.why.length === 1 && /Listening ports could not be read/.test(lsof.why[0] || '')) ok('the archiver\'s probe reads an lsof (ports) that SIGINT ended as no reading: the session is not judged idle, nothing sent');
+    else fail('the archiver read ports from an lsof that a signal cut short (lib/archive.js defaultProbe ports)', JSON.stringify(lsof));
+    // The check right before the signal: the pass's second ps -Axo, the first one clean.
+    const unread = /process list could not be read just now/;
+    const refusedUnread = (x) => Array.isArray(x.sent) && !x.sent.length && x.nps === 2 && Array.isArray(x.res) && x.res.length === 1 && x.res[0].pid === 201
+      && x.res[0].ok === false && unread.test(x.res[0].refused || '') && x.logged.length === 1 && unread.test(x.logged[0].refused || '');
+    for (const [name, x] of [['list pid 201', pass('check with 201')], ['leave pid 201 out', pass('check without 201')]]) {
+      if (refusedUnread(x)) ok(`with the check before the signal (the pass's second ps -Axo) ended by SIGINT after printing rows that ${name}, 201 is refused and logged as "the process list could not be read": nothing sent`);
+      else fail(`the engine read a ps that a signal cut short in the check before the signal, rows that ${name} (lib/act.js createEngine processList)`, JSON.stringify(x));
+    }
+    // The settle: every ps -Axo after the kill is cut, and its rows leave 201 out.
+    const settle = pass('settle');
+    const r201 = (settle.res || [])[0] || {}, l201 = (settle.logged || [])[0] || {};
+    if (Array.isArray(settle.sent) && settle.sent.join(',') === 'kill -TERM 201' && settle.res.length === 1 && r201.pid === 201 && r201.ok === false
+      && JSON.stringify(r201.stillAlive) === '[201]' && r201.freedKB === 0 && settle.logged.length === 1 && l201.ok === false && l201.gone === 0) {
+      ok('with every ps -Axo after kill -TERM 201 ended by SIGINT after printing rows that leave 201 out, the pass reports 201 still running (not ok, stillAlive [201], freedKB 0) and its log line has ok false, gone 0');
+    } else fail('the engine read a settle ps that a signal cut short as the session gone (lib/act.js createEngine processList)', JSON.stringify(settle));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 }
 
 // A lock file left by a forced restart, and every other way two archivers could meet at it. The
@@ -1260,6 +2090,27 @@ async function archiveLock() {
     else fail('the lock without hard links is wrong', JSON.stringify({ got, after }));
     if (got.ok) got.release();
 
+    // Without hard links the file is written in place, then looked at again: when it was replaced
+    // in between (by another process that took it over), it is not ours.
+    const swapped = fresh();
+    let swappedOnce = false, lost;
+    const realClose = fs.closeSync;
+    try {
+      fs.linkSync = () => { throw Object.assign(new Error('fake: no hard links here'), { code: 'EPERM' }); };
+      fs.closeSync = (fd) => {
+        realClose(fd);
+        if (!swappedOnce && fs.existsSync(swapped.file) && fs.readFileSync(swapped.file, 'utf8') === me) {
+          swappedOnce = true;
+          const other = `${swapped.file}.other`;
+          fs.writeFileSync(other, String(process.ppid));
+          fs.renameSync(other, swapped.file);
+        }
+      };
+      lost = loopMod.takeLock(swapped.home, { sleep: noSleep, commandOf: () => archiverLine });
+    } finally { fs.linkSync = link; fs.closeSync = realClose; }
+    if (swappedOnce && !lost.ok && lost.pid === process.ppid && text(swapped.file) === String(process.ppid)) ok('where hard links are refused, a lock file replaced right after it was written is not taken: the new holder keeps it');
+    else fail('a lock file replaced during the no-hard-link create was taken all the same', JSON.stringify({ swappedOnce, lost }));
+
     fs.writeFileSync(file, String(process.ppid));
     const act = { archiveIdle: async () => ({ ok: true, results: [] }) };
     const held = loopMod.start({ act, home, commandOf: () => archiverLine, sleep: noSleep });
@@ -1316,13 +2167,97 @@ async function archiveLoopPasses() {
     if (calm.passes >= 3 && !calm.notes.length && calm.after === null) ok('a loop whose lock stays put passes again and again, says nothing about it, and removes it at stop()');
     else fail('an undisturbed loop went wrong', JSON.stringify(calm));
 
+    // A fake clock: Date.now plus what the test adds to it. The first pass takes 90 s; the timer
+    // after the second pass fires 61 s after it was due, by a jump made once that timer is set.
+    {
+      let ahead = 0, passes = 0;
+      const seen = [];
+      const act = { archiveIdle: async () => {
+        seen.push('pass');
+        if (++passes === 1) ahead += 90000;
+        if (passes === 2) setTimeout(() => { ahead += 61000; }, 0);
+        return { ok: true, results: [] };
+      } };
+      // 'tick' runs at the check phase of the event loop turn of the note: the next timer of the loop
+      // fires in a later turn, so a pass before 'tick' is the late pass itself.
+      const onNote = (t) => { seen.push(t); setImmediate(() => seen.push('tick')); };
+      const loop = loopMod.start({ act, home: fresh(), everyMs: 30, onNote, commandOf: () => archiverLine, sleep: () => {}, now: () => Date.now() + ahead });
+      try { await until(() => seen.length >= 5); } finally { if (loop.stop) await loop.stop(); }
+      // In seconds, as measured: the jump is 61 s, plus however late the real timer fired.
+      const late = /^this pass came (\d+) s after it was due, as after a sleep\. Nothing judged this time; next pass in 0 min\.$/;
+      const lateS = Number((String(seen[2]).match(late) || [])[1]);
+      if (seen.length >= 5 && seen[0] === 'pass' && seen[1] === 'pass' && lateS >= 61 && lateS < 120 && seen[3] === 'tick' && seen[4] === 'pass') {
+        ok('a 90 s pass makes the next pass neither late nor skipped; a timer that fires 61 s after it was due skips that pass, and says how late it came, in seconds');
+      } else fail('lateness was measured from something other than the time the pass was due, not printed in seconds, or the late pass judged sessions', JSON.stringify(seen));
+    }
+
+    // everyMs of 5 min, as `--every 5`. The loop's clock is the test's, and its timer is run by the
+    // test: the clock is moved to when that timer was due plus a lateness, then the timer's function
+    // runs. Nothing here waits on real time for the loop.
+    {
+      const everyMs = 5 * 60000;
+      let at = 1795500000000, calls = 0, loop = null, loop2 = null, answer = null, stopped = false;
+      const notes = [], timers = [], got = [];
+      const realSet = global.setTimeout, realClear = global.clearTimeout;
+      global.setTimeout = function (fn, ms, ...a) {
+        if (ms !== everyMs) return realSet.call(this, fn, ms, ...a);
+        // A real handle that never fires by itself, so that clearTimeout() works on it as on any timer.
+        const t = { fn: () => fn(...a), setAt: at, cleared: false, fired: false, handle: realSet(() => {}, 2147483647) };
+        timers.push(t);
+        return t.handle;
+      };
+      global.clearTimeout = function (h) { for (const t of timers) if (t.handle === h) t.cleared = true; return realClear.call(this, h); };
+      try {
+        const act = { archiveIdle: async () => { calls++; return { ok: true, results: [] }; } };
+        loop = loopMod.start({ act, home: fresh(), everyMs, onNote: (t) => notes.push(t), commandOf: () => archiverLine, sleep: () => {}, now: () => at });
+        await until(() => timers.length === 1);
+        for (const lateMs of [61000, 59000, 5000, 60000, 60001]) {
+          const t = timers[timers.length - 1], before = calls, noted = notes.length;
+          at = t.setAt + everyMs + lateMs;
+          t.fired = true;
+          realClear(t.handle);
+          await t.fn();
+          got.push({ lateMs, judged: calls - before, note: notes.slice(noted).join(' | ') || null });
+        }
+        const pending = timers.length;
+        await loop.stop(); stopped = true;
+        const want = [
+          { lateMs: 61000, judged: 0, note: 'this pass came 61 s after it was due, as after a sleep. Nothing judged this time; next pass in 5 min.' },
+          { lateMs: 59000, judged: 1, note: null }, { lateMs: 5000, judged: 1, note: null }, { lateMs: 60000, judged: 1, note: null },
+          { lateMs: 60001, judged: 0, note: 'this pass came 60 s after it was due, as after a sleep. Nothing judged this time; next pass in 5 min.' }];
+        if (JSON.stringify(got) === JSON.stringify(want) && calls === 4) ok('with --every 5: a pass 61 s or 60.001 s late judges nothing and says so; one 60 s, 59 s or 5 s late is judged');
+        else fail('the one-minute rule for a late pass is wrong', JSON.stringify(got));
+        const left = timers.filter((t) => !t.fired && !t.cleared);
+        if (pending === 6 && timers.length === 6 && !left.length) ok('stop() between two passes clears the timer of the next pass, and sets no new one');
+        else fail('a timer of the loop is left after stop()', JSON.stringify({ pending, timers: timers.length, left: left.length }));
+        // stop() in the middle of a pass: the pass is held until stop() was called, then answers.
+        let inPass = 0;
+        const held = { archiveIdle: () => { inPass++; return new Promise((res) => { answer = res; }); } };
+        loop2 = loopMod.start({ act: held, home: fresh(), everyMs, onNote: (t) => notes.push(t), commandOf: () => archiverLine, sleep: () => {}, now: () => at });
+        await until(() => inPass === 1);
+        const set = timers.length;
+        const stopping = loop2.stop();
+        answer({ ok: true, results: [] });
+        await stopping; loop2 = null;
+        await new Promise((res) => setImmediate(res));
+        const left2 = timers.slice(set).filter((t) => !t.fired && !t.cleared);
+        if (inPass === 1 && timers.length === set && !left2.length) ok('stop() in the middle of a pass waits for it, and no timer of the loop is set after that pass');
+        else fail('a stop in the middle of a pass left a timer of the loop', JSON.stringify({ inPass, set: timers.length - set, left: left2.length }));
+      } finally {
+        if (loop2) { const stopping = loop2.stop(); if (answer) answer({ ok: true, results: [] }); await stopping; }
+        if (loop && loop.stop && !stopped) await loop.stop();
+        global.setTimeout = realSet; global.clearTimeout = realClear;
+        for (const t of timers) realClear(t.handle);
+      }
+    }
+
     let atSecond = null;
     const removed = await run((n, file) => {
       if (n === 1) fs.rmSync(file);
       if (n === 2) { try { atSecond = fs.readFileSync(file, 'utf8'); } catch { atSecond = 'gone'; } }
     }, (s) => s.passes >= 3);
-    if (atSecond === me && removed.passes >= 3 && removed.notes.length === 1 && /took the lock again/.test(removed.notes[0])) {
-      ok('a lock file removed during a pass is taken again before the next one, and the loop says so');
+    if (atSecond === me && removed.passes >= 3 && removed.notes.length === 1 && /took the lock again/.test(removed.notes[0]) && removed.after === null) {
+      ok('a lock file removed during a pass is taken again before the next one, the loop says so, and stop() removes the new lock');
     } else fail('a removed lock file was not taken again', JSON.stringify({ atSecond, removed }));
 
     const lost = await run((n, file) => { if (n === 1) fs.writeFileSync(file, String(process.ppid)); }, (s) => s.notes.length >= 1);
@@ -1461,6 +2396,35 @@ function loginAgent() {
     && has('ProcessType', '<string>Background</string>') && has('StandardOutPath', log) && has('StandardErrorPath', log)) {
     ok('the login agent plist runs `archive --every 5 --idle 15` at load, kept alive, throttled to 300 s, logging inside the cache folder');
   } else fail('the login agent plist is wrong', text);
+  // ExitTimeOut covers the one session in flight when launchd's SIGTERM comes (the sum is in
+  // lib/loginagent.js): archive-ai-session's kill timeout, its settle, one 250 ms sleep, one ps.
+  const actSrc = read('lib/act.js');
+  const settleMs = Number((actSrc.slice(actSrc.indexOf("'archive-ai-session': Object.freeze({")).match(/settle: \(t, check, deps\) => settleProcesses\(check\.alive, deps, (\d+)\)/) || [])[1]);
+  const psMs = Number((read('lib/platform/darwin.js').match(/LC_ALL=C ps -Axo rss,pid[^']*', \{ timeout: (\d+) \}/) || [])[1]);
+  const inFlightMs = require('../lib/act').ACTIONS['archive-ai-session'].timeoutMs + settleMs + 250 + psMs;
+  if (has('ExitTimeOut', `<integer>${la.EXIT_TIMEOUT_S}</integer>`) && inFlightMs > 0 && la.EXIT_TIMEOUT_S * 1000 >= inFlightMs && la.UNLOAD_WAIT_S > la.EXIT_TIMEOUT_S) {
+    ok(`the plist asks launchd for ${la.EXIT_TIMEOUT_S} s between SIGTERM and SIGKILL, at least the ${inFlightMs / 1000} s one session in flight can take; install and uninstall wait ${la.UNLOAD_WAIT_S} s`);
+  } else fail('the ExitTimeOut is missing, too short for a session in flight, or not shorter than the unload wait', JSON.stringify({ exit: la.EXIT_TIMEOUT_S, inFlightMs, wait: la.UNLOAD_WAIT_S, text }));
+  // The timeouts the default exec gives launchctl, read from a fake execFileSync in a child: launchd
+  // is never asked. bootout gets more than ExitTimeOut, in case it waits for the job to exit.
+  {
+    const tmpHome = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'reckon-exec-timeout-'));
+    try {
+      const script = `
+        const cp = require('node:child_process');
+        const seen = {};
+        cp.execFileSync = (c, a, o) => { seen[a[0]] = o && o.timeout; if (a[0] === 'print') throw Object.assign(new Error('fake: not loaded'), { status: 113 }); return ''; };
+        for (const k of ['execFile', 'spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
+        require(${JSON.stringify(path.join(ROOT, 'lib/loginagent.js'))}).uninstall({ home: ${JSON.stringify(tmpHome)}, uid: 501, platform: 'darwin', sleep: () => {} });
+        process.stdout.write(JSON.stringify(seen));
+      `;
+      const r = require('node:child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000, env: { HOME: tmpHome, PATH: tmpHome } });
+      let seen = null;
+      try { seen = JSON.parse(r.stdout); } catch { /* reported below */ }
+      if (seen && seen.bootout > la.EXIT_TIMEOUT_S * 1000 && seen.print === 5000) ok(`\`launchctl bootout\` gets ${seen.bootout / 1000} s, more than the ${la.EXIT_TIMEOUT_S} s of ExitTimeOut; \`launchctl print\` gets 5 s`);
+      else fail('`launchctl bootout` can time out before ExitTimeOut ends', JSON.stringify({ seen, err: r.stderr }));
+    } finally { fs.rmSync(tmpHome, { recursive: true, force: true }); }
+  }
   const odd = argsOf(la.plist({ ...job, node: '/a & b/<node>', home: '/h' }))[0];
   if (odd === '/a &amp; b/&lt;node&gt;') ok('a path with &, < or > is escaped in the plist');
   else fail('a path was written into the plist unescaped', odd);
@@ -1475,22 +2439,26 @@ function loginAgent() {
     // as the text of each failure. `loads`: a failed bootstrap leaves the agent loaded all the same.
     // `sticky`: bootout changes nothing. `slow`: questions still answered "loaded" after a bootout.
     // `mute`: no question is answered, or only the first ones as a number.
-    const launchd = ({ loaded = false, refusals = 0, loads = false, sticky = false, lists = true, mute = false, slow = 0 } = {}) => {
+    // `deaf`: no question is answered once a bootout has been run. `onBootstrap`: called at every bootstrap.
+    const launchd = ({ loaded = false, refusals = 0, loads = false, sticky = false, lists = true, mute = false, slow = 0, deaf = false, onBootstrap = null } = {}) => {
       const calls = [], waits = [], onDisk = [];
       const texts = Array.isArray(refusals) ? [...refusals] : Array(refusals).fill('fake bootstrap failure');
-      let held = loaded, going = 0, mutes = mute === true ? Infinity : Number(mute);
+      let held = loaded, going = 0, booted = false, mutes = mute === true ? Infinity : Number(mute);
       const refuse = (what, status) => Object.assign(new Error(`fake ${what} failure`), { status });
       const exec = (cmd, args) => {
         calls.push([cmd, ...args]);
         onDisk.push(fs.existsSync(file));
         if (args[0] === 'print') {
           if (mutes > 0) { mutes--; throw Object.assign(new Error('fake spawn failure'), { status: null }); }
+          if (deaf && booted) throw Object.assign(new Error('fake spawn failure'), { status: null });
           if (going && !--going) held = false;
           if (!held) throw refuse('print', 113);
         } else if (args[0] === 'bootout') {
+          booted = true;
           if (!held) throw refuse('bootout', 3);
           if (!sticky) { if (slow) going = slow + 1; else held = false; }
         } else {
+          if (onBootstrap) onBootstrap();
           if (texts.length) { if (loads) held = true; throw Object.assign(new Error(texts.shift()), { status: 5 }); }
           held = lists;
         }
@@ -1542,10 +2510,12 @@ function loginAgent() {
 
     fs.writeFileSync(file, 'older settings');
     const stuck = run(la.install, { loaded: true, sticky: true, refusals: 3 });
-    if (!stuck.r.ok && /old agent is still running.*did not stop in 25 s.*next login, unless.*Login Items.*launchctl disable.*`reckon archive --install` again/.test(stuck.r.error)
+    // The wait outlasts the ExitTimeOut asked of launchd, after which launchd kills the old agent.
+    const waited = stuck.waits.reduce((t, w) => t + w, 0);
+    if (!stuck.r.ok && new RegExp(`old agent is still running.*did not stop in ${la.UNLOAD_WAIT_S} s.*next login, unless.*Login Items.*launchctl disable.*\`reckon archive --install\` again`).test(stuck.r.error)
       && fs.readFileSync(file, 'utf8') === la.plist(base) && count(stuck.calls, 'bootstrap') === 0
-      && stuck.waits.length === 125 && stuck.waits.every((w) => w === 200) && count(stuck.calls, 'print') === 126) {
-      ok('when the old agent will not leave in 25 s, install bootstraps nothing, says it runs the old settings, and keeps the new plist');
+      && waited === la.UNLOAD_WAIT_S * 1000 && waited > la.EXIT_TIMEOUT_S * 1000 && stuck.waits.every((w) => w === 200) && count(stuck.calls, 'print') === stuck.waits.length + 1) {
+      ok(`when the old agent will not leave in ${la.UNLOAD_WAIT_S} s (more than its ExitTimeOut of ${la.EXIT_TIMEOUT_S} s), install bootstraps nothing, says it runs the old settings, and keeps the new plist`);
     } else fail('a stuck old agent was reported wrong', JSON.stringify({ r: stuck.r, calls: stuck.calls.length, waits: stuck.waits.length }));
 
     const bad = [run(la.install, { refusals: 3 }), run(la.install, { refusals: 3, mute: true })];
@@ -1557,18 +2527,35 @@ function loginAgent() {
     const gone = run(la.uninstall, { loaded: true });
     const empty = run(la.uninstall);
     if (gone.r.ok && gone.r.removed && gone.r.stopped && gone.r.was === true && gone.r.now === false && !la.installed(home)
-      && same(gone.calls, [PRINT, OUT, PRINT]) && empty.r.ok && empty.r.removed === false && empty.r.stopped === false && empty.r.was === false) {
+      && same(gone.calls, [PRINT, OUT, PRINT]) && gone.onDisk.every(Boolean) && empty.r.ok && empty.r.removed === false && empty.r.stopped === false && empty.r.was === false) {
       ok('uninstall boots the agent out and removes the plist; with nothing installed it says so, even when bootout fails');
     } else fail('uninstall is wrong', JSON.stringify({ gone, empty }));
 
     run(la.install);
     const left = run(la.uninstall, { loaded: true, sticky: true });
     const orphan = run(la.uninstall, { loaded: true, sticky: true });
-    const told = (r) => !r.ok && /Nothing starts at the next login.*still has the agent loaded/.test(r.error) && r.error.includes('launchctl bootout gui/501/com.reckon.archive');
+    const told = (r) => !r.ok && r.was === true && /Nothing starts at the next login.*still has the agent loaded/.test(r.error) && r.error.includes('launchctl bootout gui/501/com.reckon.archive');
     if (told(left.r) && left.r.removed === true && left.r.stopped === false && left.r.now === true && !la.installed(home)
-      && told(orphan.r) && orphan.r.removed === false && left.waits.length === 125) {
-      ok('an agent launchd will not unload is not called uninstalled: the plist goes, and the command is shown to run');
-    } else fail('a stuck uninstall claimed success', JSON.stringify({ left: left.r, orphan: orphan.r }));
+      && told(orphan.r) && orphan.r.removed === false && left.waits.length * 200 === la.UNLOAD_WAIT_S * 1000
+      && left.onDisk.length === left.waits.length + 3 && left.onDisk.every(Boolean)) {
+      ok('an agent launchd will not unload is not called uninstalled: the plist goes, and the command is shown to run; the plist is still on disk at every question and the bootout');
+    } else fail('a stuck uninstall claimed success', JSON.stringify({ left: left.r, orphan: orphan.r, onDisk: left.onDisk.length }));
+    // `was` and `now` come back on that failure too, whatever launchd answered first.
+    run(la.install);
+    const leftBlind = run(la.uninstall, { loaded: true, sticky: true, mute: 1 });
+    if (!leftBlind.r.ok && /still has the agent loaded/.test(leftBlind.r.error) && leftBlind.r.was === null && leftBlind.r.now === true && leftBlind.r.stopped === false) {
+      ok('a stuck uninstall whose first question went unanswered says so: was is null, now is true');
+    } else fail('a stuck uninstall lost what launchd answered first', JSON.stringify(leftBlind.r));
+    reset();
+    // stopped is true only when both answers came: loaded before, not loaded after.
+    run(la.install);
+    const noBefore = run(la.uninstall, { loaded: true, mute: 1 });
+    run(la.install);
+    const noAfter = run(la.uninstall, { loaded: true, deaf: true });
+    if (noBefore.r.ok && noBefore.r.was === null && noBefore.r.now === false && noBefore.r.stopped === false
+      && noAfter.r.ok && noAfter.r.was === true && noAfter.r.now === null && noAfter.r.stopped === false) {
+      ok('uninstall calls the agent stopped only when it was asked both times: not with no answer before, not with no answer after');
+    } else fail('stopped was claimed without both answers', JSON.stringify({ noBefore: noBefore.r, noAfter: noAfter.r }));
 
     const ask = (o) => la.loaded({ uid: 501, exec: launchd(o).exec });
     const timedOut = la.loaded({ uid: 501, exec: () => { throw Object.assign(new Error('timed out'), { status: null, code: 'ETIMEDOUT' }); } });
@@ -1638,21 +2625,38 @@ function loginAgent() {
     else {
       run(la.install);
       const dir = path.dirname(file);
-      let held, stuckHeld, blind;
+      let held, stuckHeld, blind, noBefore, noAfter;
       fs.chmodSync(dir, 0o500);
       try {
         held = run(la.uninstall, { loaded: true });
         stuckHeld = run(la.uninstall, { loaded: true, sticky: true });
         blind = run(la.uninstall, { mute: true });
+        noBefore = run(la.uninstall, { loaded: true, mute: 1 });
+        noAfter = run(la.uninstall, { loaded: true, deaf: true });
       } finally { fs.chmodSync(dir, 0o755); }
       const stayed = (r) => !r.ok && r.removed === false && /Could not remove .*The file stayed.*next login.*unless it is turned off under Login Items in System Settings or with launchctl disable/.test(r.error);
       if (stayed(held.r) && held.r.stopped === true && held.r.was === true && held.r.now === false && /agent was stopped, but it comes back/.test(held.r.error) && !held.r.error.includes(COMMAND)) {
         ok('a plist that cannot be removed: uninstall says the file stayed, that the agent was stopped and that it comes back');
       } else fail('an unremovable plist was reported wrong', JSON.stringify(held.r));
-      if (stayed(stuckHeld.r) && stuckHeld.r.stopped === false && stuckHeld.r.now === true && /still has the agent loaded/.test(stuckHeld.r.error) && stuckHeld.r.error.includes(COMMAND) && !/was stopped/.test(stuckHeld.r.error)
+      if (held.onDisk.length === 3 && held.onDisk.every(Boolean) && stuckHeld.onDisk.every(Boolean)) ok('the plist is on disk at every question and bootout, whether or not it can be removed afterwards');
+      else fail('the plist was not on disk during a launchctl call', JSON.stringify({ held: held.onDisk, stuckHeld: stuckHeld.onDisk }));
+      if (stayed(noBefore.r) && noBefore.r.stopped === false && noBefore.r.was === null && !/was stopped/.test(noBefore.r.error) && /While the file exists the agent starts at the next login/.test(noBefore.r.error)
+        && stayed(noAfter.r) && noAfter.r.stopped === false && noAfter.r.now === null && !/was stopped/.test(noAfter.r.error) && /could not be asked/.test(noAfter.r.error)) {
+        ok('a plist that cannot be removed: the agent is not called stopped when launchd was not asked before or after the bootout');
+      } else fail('an unanswered question was reported as a stop', JSON.stringify({ noBefore: noBefore.r, noAfter: noAfter.r }));
+      if (stayed(stuckHeld.r) && stuckHeld.r.stopped === false && stuckHeld.r.was === true && stuckHeld.r.now === true && /still has the agent loaded/.test(stuckHeld.r.error) && stuckHeld.r.error.includes(COMMAND) && !/was stopped/.test(stuckHeld.r.error)
         && stayed(blind.r) && blind.r.now === null && /could not be asked/.test(blind.r.error) && blind.r.error.includes(COMMAND) && !/was stopped/.test(blind.r.error)) {
         ok('a plist that cannot be removed with the agent loaded, or not asked about: uninstall shows the command that stops it');
       } else fail('an unremovable plist with a loaded agent was reported wrong', JSON.stringify({ stuckHeld: stuckHeld.r, blind: blind.r }));
+      // Three failed bootstraps, and the folder turns read-only in the middle of them: the plist
+      // cannot be removed, and the sentence says it starts at the next login unless it is turned off.
+      reset();
+      let stays;
+      try { stays = run(la.install, { refusals: 3, onBootstrap: () => fs.chmodSync(dir, 0o500) }); } finally { fs.chmodSync(dir, 0o755); }
+      if (!stays.r.ok && count(stays.calls, 'bootstrap') === 3 && fs.existsSync(file)
+        && /The plist could not be removed either: remove .*com\.reckon\.archive\.plist, or it starts at the next login, unless it is turned off under Login Items in System Settings or with launchctl disable\./.test(stays.r.error)) {
+        ok('three failed bootstraps and a plist that cannot be removed: the error says it starts at the next login unless it is turned off');
+      } else fail('a plist left after failed bootstraps was reported wrong', JSON.stringify(stays.r));
     }
 
     fs.rmSync(path.join(home, 'Library'), { recursive: true });
@@ -1677,15 +2681,27 @@ function loginAgent() {
     // The command line, in a child whose child_process is a fake and whose PATH is empty: even a
     // broken refusal could neither reach the real launchctl nor see a real session.
     // `grow`: a file the fake session ps appends 1 MB to before it answers, in the middle of a pass.
-    const childScript = (argv, { root = ROOT, loaded = false, mute = false, refusals = 0, sticky = false, noPs = false, other = null, exitAfter = 0, uid = 501, grow = null } = {}) => `
+    // `flip`: { file, to }: at the first launchctl call the lock file is written with `to`, or removed when `to` is null;
+    // with `dir: true`, `file` is removed with everything in it, and made again as an empty folder when `to` is not null
+    // (as a file holding `to` with `asFile: true`); with `mode`, `file` only gets that mode.
+    // `archived`: the engine is a fake whose pass archives one fake session (and grows `grow` first).
+    const childScript = (argv, { root = ROOT, loaded = false, mute = false, refusals = 0, sticky = false, noPs = false, other = null, exitAfter = 0, uid = 501, grow = null, flip = null, archived = false } = {}) => `
       const cp = require('node:child_process');
       const calls = [];
+      let flipped = false;
       let held = ${loaded}, refusals = ${refusals}, mutes = ${mute === true ? 'Infinity' : Number(mute)};
       // No test waits for the real clock inside launchd's waits or the lock's.
       Atomics.wait = () => 'timed-out';
       process.getuid = () => ${uid};
       cp.execFileSync = (c, a) => {
         calls.push([c, ...a].join(' '));
+        if (${!!flip} && c === 'launchctl' && !flipped) {
+          flipped = true;
+          const f = ${JSON.stringify(flip && flip.file)}, to = ${JSON.stringify(flip && flip.to)}, mode = ${JSON.stringify(flip && flip.mode != null ? flip.mode : null)};
+          if (mode !== null) require('node:fs').chmodSync(f, mode);
+          else if (${!!(flip && flip.dir)}) { require('node:fs').rmSync(f, { recursive: true, force: true }); if (to !== null) { if (${!!(flip && flip.asFile)}) require('node:fs').writeFileSync(f, to); else require('node:fs').mkdirSync(f); } }
+          else if (to === null) require('node:fs').rmSync(f, { force: true }); else require('node:fs').writeFileSync(f, to);
+        }
         if (c === 'ps') return ${JSON.stringify(other)};
         const refuse = (status) => { throw Object.assign(new Error('fake launchctl failure'), { status }); };
         if (a[0] === 'print') { if (mutes > 0) { mutes--; refuse(null); } if (!held) refuse(113); }
@@ -1696,6 +2712,13 @@ function loginAgent() {
       cp.execFile = (c, a, o, cb) => { calls.push([c, ...a].join(' ')); if (${!!grow}) require('node:fs').appendFileSync(${JSON.stringify(grow)}, 'y'.repeat(1024 * 1024 + 1)); process.nextTick(cb, ${noPs} ? new Error('no ps') : null, ${noPs} ? '' : ' 100 1 1 0.0 00:01 Thu Nov 26 10:00:00 2026 ?? node', ''); };
       for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'fork']) cp[k] = () => { throw new Error('no child process in this test'); };
       Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      if (${archived}) {
+        const engine = require(${JSON.stringify(path.join(root, 'lib/act.js'))});
+        engine.archiveIdle = async () => {
+          if (${!!grow}) require('node:fs').appendFileSync(${JSON.stringify(grow)}, 'y'.repeat(1024 * 1024 + 1));
+          return { ok: true, results: [{ ok: true, pid: 4242, cwd: '/x/fake', freedKB: 2048, resume: 'claude --resume fake-session' }] };
+        };
+      }
       process.on('exit', () => process.stdout.write('CALLS ' + JSON.stringify(calls)));
       if (${exitAfter}) setTimeout(() => process.exit(), ${exitAfter});
       process.argv = [process.execPath, 'reckon', 'archive', ...${JSON.stringify(argv)}];
@@ -1729,7 +2752,8 @@ function loginAgent() {
     else fail('`archive --install` did something else', JSON.stringify({ inst, wrote }));
     const FIRST = /The agent's first pass archives the Claude Code sessions idle for 15 min or more\./;
     const ONE = /Only one archiving loop runs at a time/;
-    if (/launchd loaded the agent\./.test(inst.out) && FIRST.test(inst.out) && ONE.test(inst.out) && !/starts now|within seconds/.test(inst.out)
+    if (/launchd loaded the agent\./.test(inst.out) && FIRST.test(inst.out)
+      && inst.out.includes('At every login, unless it is turned off under Login Items in System Settings or with launchctl disable, it runs:\n') && ONE.test(inst.out) && !/starts now|within seconds/.test(inst.out)
       && inst.out.includes(`Node:   ${process.execPath}\n`) && inst.out.includes(`reckon: ${script}\n`) && /moves, run `reckon archive --install` again/.test(inst.out)
       && !/npx/.test(inst.out)) ok('`archive --install` says launchd loaded the agent and what its first pass archives, promises no deadline, and names the two pinned paths');
     else fail('`archive --install` does not say what it just started', inst.out);
@@ -1749,7 +2773,7 @@ function loginAgent() {
     const want = {
       absent: /Login agent: not installed\. `reckon archive --install`/,
       loaded: /Login agent: installed and loaded.*`reckon archive --uninstall`/,
-      idle: /Login agent: installed, not loaded now\. It should start at the next login, unless it is turned off under Login Items in System Settings or with launchctl disable; `reckon archive --install` loads it now/,
+      idle: /Login agent: installed, not loaded now\. It should start at the next login, unless it is turned off under Login Items in System Settings or with launchctl disable\. If it is not turned off, `reckon archive --install` loads it now\./,
       mute: /Login agent: installed \(.*could not be asked/,
       noPs: /Login agent: installed, not loaded now/,
       moved: /Login agent: broken: \/n\/bin\/node and \/r\/bin\/reckon no longer exist\. Run `reckon archive --install` again/,
@@ -1800,12 +2824,164 @@ function loginAgent() {
     const beside = cli(['--install'], { other: 'node /x/bin/reckon archive --every 5' });
     const alone = cli(['--install'], { other: '/usr/sbin/cfprefsd agent' });
     fs.rmSync(lockAt);
+    // The lock changes between the two readings, inside the fake launchctl. The output is what the
+    // tree prints when nobody was seen holding it both times, and no pid is named as running.
+    const archiverLine = 'node /x/bin/reckon archive --every 5';
+    const flipped = [
+      ['held, then gone', process.pid, null],
+      ['held, then another pid', process.pid, String(process.ppid)],
+      ['nobody, then held', null, String(process.pid)],
+    ].map(([what, before, to]) => {
+      fs.rmSync(lockAt, { force: true });
+      if (before != null) fs.writeFileSync(lockAt, String(before));
+      const r = cli(['--install'], { other: archiverLine, flip: { file: lockAt, to } });
+      fs.rmSync(lockAt, { force: true });
+      return [what, r];
+    });
+    const misflipped = flipped.filter(([, r]) => !(r.status === 0 && FIRST.test(r.out) && ONE.test(r.out) && !/already runs/.test(r.out) && !/in pid \d/.test(r.out)));
+    if (!misflipped.length) ok('`archive --install` names no pid as running when the lock changed between its two readings, in all three cases');
+    else fail('a lock that changed during the install was named as a running archiver', JSON.stringify(misflipped));
     const named = `pid ${process.pid}`;
     if (beside.status === 0 && beside.out.includes(`An archiving loop already runs in ${named}: the agent retries every 5 minutes and starts archiving when that loop stops.`)
       && !ONE.test(beside.out) && !FIRST.test(beside.out)) ok('`archive --install` beside a running archiver names its pid and says the agent waits for it');
     else fail('a running archiver was not named', JSON.stringify(beside));
     if (alone.status === 0 && FIRST.test(alone.out) && ONE.test(alone.out) && !alone.out.includes(named)) ok('`archive --install` with a lock left by another program says what its first pass archives');
     else fail('a stale lock was taken for a running archiver', JSON.stringify(alone));
+
+    // A live pid in the lock whose command line ps does not give: only that much is said.
+    fs.writeFileSync(lockAt, String(process.pid));
+    const unread = cli(['--install'], { other: null });
+    fs.rmSync(lockAt);
+    if (unread.status === 0 && unread.out.includes(`The lock file ~/.cache/reckon/archive.pid names ${named}, which is alive; what it runs could not be read. The agent retries every 5 minutes and starts archiving when that process stops.`)
+      && !/An archiving loop already runs/.test(unread.out) && !FIRST.test(unread.out)) ok('`archive --install` beside a live pid whose command line cannot be read says only that');
+    else fail('a pid whose command line was not read was called an archiving loop', JSON.stringify(unread));
+
+    // A lock file that cannot be read: a folder in its place, and (not as root) a file of mode 000.
+    const blocked = [];
+    fs.mkdirSync(lockAt);
+    blocked.push(['EISDIR', cli(['--install'])]);
+    fs.rmSync(lockAt, { recursive: true });
+    if (process.platform !== 'win32' && !(process.getuid && process.getuid() === 0)) {
+      fs.writeFileSync(lockAt, '4242');
+      fs.chmodSync(lockAt, 0o000);
+      try { blocked.push(['EACCES', cli(['--install'])]); } finally { fs.rmSync(lockAt, { force: true }); }
+    }
+    const blockedWrong = blocked.filter(([code, r]) => !(r.status === 1 && /^Installed /.test(r.out) && /launchd loaded the agent\./.test(r.out)
+      && r.err.includes(`~/.cache/reckon/archive.pid is there but cannot be read (${code}): the agent starts no archiving loop while it stays so, and retries every 5 minutes. If no session archiver runs, remove that file.`)
+      && !FIRST.test(r.out) && !ONE.test(r.out) && !/already runs/.test(r.out)));
+    if (!blockedWrong.length) ok(`\`archive --install\` with a lock file that cannot be read installs, names the file, says the agent archives nothing while it stays so, and exits 1 (${blocked.map(([c]) => c).join(', ')})`);
+    else fail('an unreadable lock file was reported as a lock the agent can take', JSON.stringify(blockedWrong));
+
+    // A dangling symlink at the lock's path, a lock that turns into a folder between the install's two
+    // readings, the lock's folder gone meanwhile, and (not as root) a folder of mode 000 or 0555.
+    // takeLock runs here on the same home, so what the install says about the agent is what it does.
+    const loopMod = require('../lib/archiveloop');
+    const noSleep = () => {};
+    const lockDir = path.dirname(lockAt);
+    const installedLines = (r) => /^Installed /.test(r.out) && /launchd loaded the agent\./.test(r.out) && /Pinned in the plist:/.test(r.out);
+    const noLoop = (r) => !FIRST.test(r.out) && !ONE.test(r.out) && !/already runs/.test(r.out);
+    const takeOn = (commandOf) => { const t = loopMod.takeLock(home, { sleep: noSleep, commandOf }); if (t.ok) t.release(); return t.ok ? 'taken' : t.error; };
+    fs.symlinkSync(path.join(home, 'no-such-target'), lockAt);
+    const dangling = cli(['--install']);
+    const danglingTake = takeOn();
+    fs.rmSync(lockAt, { force: true });
+    if (dangling.status === 1 && installedLines(dangling) && noLoop(dangling) && /^Could not take /.test(danglingTake)
+      && dangling.err.includes('~/.cache/reckon/archive.pid is there but cannot be read (ENOENT): the agent starts no archiving loop while it stays so')) {
+      ok('`archive --install` with a dangling symlink as the lock file says it is there but cannot be read (ENOENT) and exits 1, and takeLock refuses it');
+    } else fail('a dangling symlink at the lock path was reported as no lock', JSON.stringify({ dangling, danglingTake }));
+    const turned = cli(['--install'], { flip: { file: lockAt, to: '', dir: true } });
+    fs.rmSync(lockAt, { recursive: true, force: true });
+    if (turned.status === 1 && installedLines(turned) && noLoop(turned) && turned.err.includes('~/.cache/reckon/archive.pid is there but cannot be read (EISDIR)')) {
+      ok('`archive --install` reports the lock as it is after launchd was asked: absent before, a folder after, gives the cannot-be-read line and exit 1');
+    } else fail('a lock that became unreadable during the install was not reported', JSON.stringify(turned));
+    const goneDir = cli(['--install'], { flip: { file: lockDir, to: null, dir: true } });
+    const goneTake = takeOn();
+    if (goneDir.status === 0 && FIRST.test(goneDir.out) && ONE.test(goneDir.out) && !goneDir.err && goneTake === 'taken') {
+      ok('`archive --install` says nothing against a lock folder that is missing after loading the agent, and takeLock makes that folder');
+    } else fail('a missing lock folder, which takeLock makes, was reported', JSON.stringify({ goneDir, goneTake }));
+    // The lock's folder is a file: lockState on its own, and that folder turned into a file between
+    // the install's two readings.
+    const fileHome = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-lock-dir-file-'));
+    let fileState;
+    try {
+      fs.mkdirSync(path.join(fileHome, '.cache'));
+      fs.writeFileSync(path.join(fileHome, '.cache', 'reckon'), 'not a folder');
+      fileState = loopMod.lockState(fileHome);
+    } finally { fs.rmSync(fileHome, { recursive: true, force: true }); }
+    fs.mkdirSync(lockDir, { recursive: true });
+    const asFile = cli(['--install'], { flip: { file: lockDir, to: 'not a folder', dir: true, asFile: true } });
+    const asFileTake = takeOn();
+    fs.rmSync(lockDir, { recursive: true, force: true });
+    if (fileState.unreadable === 'ENOTDIR' && fileState.unseen === true && fileState.pid === undefined
+      && asFile.status === 1 && installedLines(asFile) && noLoop(asFile) && !/is there but|cannot create files/.test(asFile.err) && asFileTake !== 'taken'
+      && asFile.err.includes('~/.cache/reckon/archive.pid cannot be looked up (ENOTDIR), so whether it is there is not known.')) {
+      ok('the lock\'s folder is a file: lockState gives ENOTDIR with unseen, not "no lock"; `archive --install` with that folder turned into a file after loading the agent says the lock cannot be looked up and exits 1, and takeLock fails there');
+    } else fail('a lock whose folder is a file was reported as no lock', JSON.stringify({ fileState, asFile, asFileTake }));
+    // The read and lstat fail with different codes (a fake fs, in this process): the code given is lstat's.
+    {
+      const fileHome2 = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-lock-codes-'));
+      const lock2 = loopMod.lockFile(fileHome2);
+      const realRead = fs.readFileSync, realLstat = fs.lstatSync;
+      let codes;
+      fs.readFileSync = function (f, ...a) { if (f === lock2) throw Object.assign(new Error('read failed'), { code: 'EIO' }); return realRead.call(this, f, ...a); };
+      fs.lstatSync = function (f, ...a) { if (f === lock2) throw Object.assign(new Error('lstat failed'), { code: 'EACCES' }); return realLstat.call(this, f, ...a); };
+      try { codes = loopMod.lockState(fileHome2); } finally { fs.readFileSync = realRead; fs.lstatSync = realLstat; fs.rmSync(fileHome2, { recursive: true, force: true }); }
+      if (codes.unreadable === 'EACCES' && codes.unseen === true) ok('when the read fails with EIO and lstat with EACCES, lockState gives EACCES, the code of lstat, with unseen');
+      else fail('lockState gave another code than the one lstat failed with', JSON.stringify(codes));
+    }
+    fs.mkdirSync(lockDir, { recursive: true });
+    if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) ok('(a lock folder this user cannot open or write cannot be made here: skipped)');
+    else {
+      // Mode 000 with a lock inside that names this live process, as an archiver: lstat fails with EACCES.
+      fs.writeFileSync(lockAt, String(process.pid));
+      let dark, darkState, darkTake;
+      fs.chmodSync(lockDir, 0o000);
+      try {
+        darkState = loopMod.lockState(home, { commandOf: () => archiverLine });
+        dark = cli(['--install'], { other: archiverLine });
+        darkTake = takeOn(() => archiverLine);
+      } finally { fs.chmodSync(lockDir, 0o755); }
+      fs.rmSync(lockAt, { force: true });
+      if (darkState.unreadable === 'EACCES' && darkState.unseen === true && darkState.pid === undefined
+        && dark.status === 1 && installedLines(dark) && noLoop(dark) && !/is there but/.test(dark.err) && /EACCES/.test(darkTake)
+        && dark.err.includes('~/.cache/reckon/archive.pid cannot be looked up (EACCES), so whether it is there is not known. The agent creates its lock file through the same folders: it starts no archiving loop while this stays so, and retries every 5 minutes. ~/.cache/reckon and every folder above it must be a folder you can open.')) {
+        ok('the lock folder at mode 000 with a lock inside: lockState gives EACCES with unseen, not "no lock"; `archive --install` says the file cannot be looked up and exits 1; takeLock fails there with EACCES');
+      } else fail('a lock in a folder that cannot be searched was reported as no lock', JSON.stringify({ darkState, dark, darkTake }));
+      // No lock file and the folder searchable at the first reading; mode 000 from the first launchctl
+      // call on, so only the second reading cannot look the file up.
+      let darkAfter;
+      try { darkAfter = cli(['--install'], { flip: { file: lockDir, mode: 0o000 } }); } finally { fs.chmodSync(lockDir, 0o755); }
+      if (darkAfter.status === 1 && installedLines(darkAfter) && noLoop(darkAfter) && !/is there but|cannot create files/.test(darkAfter.err)
+        && darkAfter.err.includes('~/.cache/reckon/archive.pid cannot be looked up (EACCES), so whether it is there is not known.')) {
+        ok('`archive --install` with no lock file before launchd was asked and the lock folder at mode 000 after: it says the file cannot be looked up and exits 1');
+      } else fail('a lock that could be looked up only before the install was reported by the first reading', JSON.stringify(darkAfter));
+      // Mode 0555: no lock file, a lock left by another program, or one that names a live archiver.
+      // takeLock cannot write there, whoever holds the lock.
+      const readOnly = [['no lock file', null, null], ['a lock left by another program', String(process.pid), '/usr/sbin/cfprefsd agent'],
+        ['a lock that names a live archiver', String(process.pid), archiverLine]].map(([what, lock, line]) => {
+        if (lock) fs.writeFileSync(lockAt, lock);
+        fs.chmodSync(lockDir, 0o555);
+        try { return [what, cli(['--install'], { other: line }), takeOn(() => line)]; }
+        finally { fs.chmodSync(lockDir, 0o755); fs.rmSync(lockAt, { force: true }); }
+      });
+      const roWrong = readOnly.filter(([, r, take]) => !(r.status === 1 && installedLines(r) && noLoop(r) && /EACCES/.test(take)
+        && r.err.includes('This user cannot create files in ~/.cache/reckon (EACCES): the agent cannot create its lock file there, so it starts no archiving loop while that stays so, and retries every 5 minutes.')));
+      if (!roWrong.length) ok('`archive --install` with the lock folder at mode 0555 says the agent cannot create its lock file there, prints no first pass and no running loop, and exits 1, and takeLock fails there with EACCES (no lock file; a stale one; one that names a live archiver)');
+      else fail('a lock folder this user cannot write was reported as one the agent can lock', JSON.stringify(roWrong));
+    }
+
+    // A refused install measures nothing: a live pid in the lock, and still no ps.
+    const { spawn: spawnKid } = require('node:child_process');
+    const kid = spawnKid(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    let refusedLive;
+    fs.rmSync(path.join(home, 'Library'), { recursive: true, force: true });
+    try {
+      fs.writeFileSync(lockAt, String(kid.pid));
+      refusedLive = [0, -1].map((u) => cli(['--install'], { uid: u, other: 'node /x/bin/reckon archive --every 5' }));
+    } finally { kid.kill(); fs.rmSync(lockAt, { force: true }); }
+    if (refusedLive.every((r) => r.status === 1 && /without sudo|no user id/.test(r.err) && !r.out && r.ran && !r.ran.length) && !fs.existsSync(path.join(home, 'Library'))) {
+      ok('a refused `archive --install` runs nothing, not even ps, when the lock names a live pid');
+    } else fail('a refused install still read the process in the lock', JSON.stringify(refusedLive));
 
     const asRootCli = (() => { fs.rmSync(path.join(home, 'Library'), { recursive: true, force: true }); return ['--install', '--uninstall'].map((a) => cli([a], { uid: 0, loaded: true })); })();
     if (asRootCli.every((r) => r.status === 1 && /^The login agent belongs to the user who logs in.*without sudo/.test(r.err) && !r.out && r.ran && !r.ran.length) && !fs.existsSync(path.join(home, 'Library'))) {
@@ -1894,20 +3070,26 @@ function loginAgent() {
     } else fail('the agent log is handled wrong', JSON.stringify({ cut, small, byHand, foreign, locked }));
 
     // The log grows past 1 MB during the first pass of `--every`, after the cut made at start.
-    const during = (xpc) => {
+    const during = (xpc, archived = false) => {
       fs.rmSync(logFile, { force: true });
       fs.rmSync(require('../lib/archiveloop').lockFile(home), { force: true });
       fs.writeFileSync(logFile, '');
       const fd = fs.openSync(logFile, 'a');
-      const r = spawnSync(process.execPath, ['-e', childScript(['--every', '5'], { grow: logFile, exitAfter: 1500 })], { timeout: 30000, stdio: ['ignore', fd, fd], env: childEnv(xpc ? { XPC_SERVICE_NAME: xpc } : {}) });
+      const r = spawnSync(process.execPath, ['-e', childScript(['--every', '5'], { grow: logFile, exitAfter: 1500, archived })], { timeout: 30000, stdio: ['ignore', fd, fd], env: childEnv(xpc ? { XPC_SERVICE_NAME: xpc } : {}) });
       fs.closeSync(fd);
       const after = fs.readFileSync(logFile, 'utf8');
-      return { status: r.status, size: after.length, grew: after.includes('yyyy'), tail: after.slice(-300) };
+      return { status: r.status, size: after.length, grew: after.includes('yyyy'), line: after.includes('archived pid 4242'), tail: after.slice(-300) };
     };
     const agentPass = during('com.reckon.archive'), handPass = during(null);
     if (agentPass.status === 0 && !agentPass.grew && agentPass.size < MB && handPass.status === 0 && handPass.grew && handPass.size > MB) {
       ok('the login agent also empties its log after a pass; a run by hand leaves it');
     } else fail('the log is not cut after a pass', JSON.stringify({ agentPass, handPass }));
+    // The same, when the pass archives a session: the cut comes before the pass's own lines.
+    const agentArchived = during('com.reckon.archive', true), handArchived = during(null, true);
+    if (agentArchived.status === 0 && !agentArchived.grew && agentArchived.line && agentArchived.size < 2000
+      && handArchived.status === 0 && handArchived.grew && handArchived.line) {
+      ok('the login agent cuts its log after a pass and before the pass prints, so the line for the session it archived stays in it');
+    } else fail('the log cut came after the pass printed its lines', JSON.stringify({ agentArchived, handArchived }));
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 }
 
@@ -4973,6 +6155,11 @@ async function phase4() {
   await step('archive lock', async () => { await archiveLock(); });
   await step('archive loop passes', async () => { await archiveLoopPasses(); });
   await step('archive lock race', async () => { await archiveLockRace(); });
+  await step('archive stop mid-pass', async () => { await archiveStop(); });
+  await step('command cut short', async () => { await commandCutShort(); });
+  await step('command results as in base', async () => { await commandResults(); });
+  await step('readers of a command cut short', async () => { await cutReaders(); });
+  await step('the archiver reads a command cut short as no reading', async () => { await cutOnArchiverPath(); });
   await step('login agent', async () => { loginAgent(); });
   await step('memory plan', async () => { await memoryPlan(); });
   await step('phase 4', async () => { await phase4(); });

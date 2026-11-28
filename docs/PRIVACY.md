@@ -66,7 +66,8 @@ no accounts, no API keys, and no server it talks to except itself.
   cache folder besides `./reckon-report.txt` from `reckon report`, and the second removes it. They
   run `launchctl bootout` and, to install, `launchctl bootstrap`, on that label only, and neither is
   recorded in `actions.log`. While the agent is installed, launchd starts the archiver at every
-  login, as a background process. `launchctl print` on the same label, which only reads, tells
+  login, as a background process, unless it is turned off under Login Items in System Settings or with
+  `launchctl disable`. `launchctl print` on the same label, which only reads, tells
   `--install`, `--uninstall` and the `reckon archive` report whether it is loaded.
 - For the Docker advice card on the Memory tab, and only while Docker Desktop's VM is running, reads
   one more file of yours, read-only: Docker Desktop's own settings, `~/Library/Group Containers/group.com.docker/settings-store.json`
