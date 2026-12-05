@@ -2093,22 +2093,29 @@ async function archiveLock() {
     // Without hard links the file is written in place, then looked at again: when it was replaced
     // in between (by another process that took it over), it is not ours.
     const swapped = fresh();
-    let swappedOnce = false, lost;
+    let swappedOnce = false, inHook = false, lost;
     const realClose = fs.closeSync;
     try {
       fs.linkSync = () => { throw Object.assign(new Error('fake: no hard links here'), { code: 'EPERM' }); };
+      // Node 18's readFileSync and writeFileSync close their file through fs.closeSync, so this hook
+      // runs again from inside itself; inHook keeps those inner closes plain.
       fs.closeSync = (fd) => {
         realClose(fd);
-        if (!swappedOnce && fs.existsSync(swapped.file) && fs.readFileSync(swapped.file, 'utf8') === me) {
-          swappedOnce = true;
-          const other = `${swapped.file}.other`;
-          fs.writeFileSync(other, String(process.ppid));
-          fs.renameSync(other, swapped.file);
-        }
+        if (inHook || swappedOnce) return;
+        inHook = true;
+        try {
+          if (fs.existsSync(swapped.file) && fs.readFileSync(swapped.file, 'utf8') === me) {
+            swappedOnce = true;
+            const other = `${swapped.file}.other`;
+            fs.writeFileSync(other, String(process.ppid));
+            fs.renameSync(other, swapped.file);
+          }
+        } finally { inHook = false; }
       };
       lost = loopMod.takeLock(swapped.home, { sleep: noSleep, commandOf: () => archiverLine });
     } finally { fs.linkSync = link; fs.closeSync = realClose; }
-    if (swappedOnce && !lost.ok && lost.pid === process.ppid && text(swapped.file) === String(process.ppid)) ok('where hard links are refused, a lock file replaced right after it was written is not taken: the new holder keeps it');
+    if (!swappedOnce) fail('the no-hard-link test never replaced the lock file: createLock no longer closes it through fs.closeSync, so the test proves nothing', JSON.stringify({ lost }));
+    else if (!lost.ok && lost.pid === process.ppid && text(swapped.file) === String(process.ppid)) ok('where hard links are refused, a lock file replaced right after it was written is not taken: the new holder keeps it');
     else fail('a lock file replaced during the no-hard-link create was taken all the same', JSON.stringify({ swappedOnce, lost }));
 
     fs.writeFileSync(file, String(process.ppid));
