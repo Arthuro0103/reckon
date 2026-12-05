@@ -104,6 +104,16 @@ Nothing is measured again until you ask.
 Obsidian vaults by their marker directory. To override any of it, copy
 `reckon.config.example.json` to `reckon.config.json` — that name is gitignored, so your paths
 never end up in a commit.
+reckon reads `reckon.config.json` from the folder you run it in (the current directory), so run
+it from the folder that holds the file.
+
+Two environment variables change how it runs:
+
+- `PORT` sets the panel's port (default `4127`). It applies to the panel, started with `reckon`,
+  `npx @arthurparis/reckon` or `node server.js`: `PORT=4200 node server.js`.
+- `RECKON_ACT_DRY_RUN=1` makes the action engine log the command it would run and run nothing. Any
+  other value leaves it off. It covers the panel's **Do** button and the session archiver
+  (`reckon archive --run` and `--every`), which then print `dry run, pid …: would run …`.
 
 ## Using it with an AI agent
 
@@ -261,6 +271,14 @@ node bin/reckon archive --idle 30    # a longer threshold (5 minutes at least)
 node bin/reckon archive --install    # macOS: run --every 5 at every login (unless turned off), from now on
 node bin/reckon archive --uninstall  # remove that login agent
 ```
+
+To see whether the login agent is running, ask launchd: `launchctl print gui/$(id -u)/com.reckon.archive`
+(it fails if the agent is not loaded). Its output goes to `~/.cache/reckon/archive.launchd.log`, and
+`reckon archive --list` shows what it archived. To stop it, run `reckon archive --uninstall`.
+
+A stop ends the archiver cleanly. On ctrl+c, SIGTERM or a closed terminal, `reckon archive --run` and
+`--every` signal no further session, settle and log the one already signalled, print how far the pass
+got, and exit 0. The login agent's plist gives launchd 35 s to wait for that before it kills the process.
 
 The login agent logs to `~/.cache/reckon/archive.launchd.log`. It shares one lock,
 `~/.cache/reckon/archive.pid`, with `reckon archive --every` and `reckon watch --pet`, so that one
