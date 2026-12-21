@@ -132,6 +132,10 @@ Other agents (Cursor, Codex, Gemini CLI) can read [AGENTS.md](AGENTS.md), which 
 
 The skills live in the repo, not in the npm package, so they work from a clone, not from `npx`.
 
+### Agents that drive the screen
+
+The rule above only reaches an agent that has read it. One that sees your screen and clicks for you (OpenAI's Skydive, for example) has not, and reckon cannot tell its click from yours. **Do** and then **Confirm** runs a real action, and so does **Confirm all** on a queue. The five-second countdown and the second measurement do not check who is clicking. Do not leave such an agent working unattended with the panel open: close the panel first, or stay and make those clicks yourself.
+
 ---
 
 ## The tabs
