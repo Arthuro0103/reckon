@@ -20,8 +20,27 @@ if (major < 18) {
   process.exit(1);
 }
 
+const HELP = `reckon                  start the panel on http://127.0.0.1:4127 (PORT changes the port)
+reckon --open           start the panel and open it in your browser
+reckon scan             deep scan of the disk, in the terminal
+reckon check            run the project's self checks
+reckon report           write ./reckon-report.txt: what worked and what did not
+reckon archive          idle Claude Code sessions: [--run|--every <min>|--list|--install|--uninstall] [--idle <min>]
+reckon watch            warn when the machine struggles: [--once] [--interval <seconds>] [--no-notify] [--corner|--pet] [--no-archive]
+reckon help             this help (also -h, --help)
+
+\`reckon archive\` alone only reports. \`reckon archive --help\` and \`reckon watch --help\` explain each option.`;
+
 const arg = process.argv[2];
-if (arg === 'scan') require('./scan.js');
+// Help comes before the dispatch: nothing below runs, so no port, no process and no file. Any other
+// word reckon does not know still reaches the server, with or without a help flag after it.
+const flag = process.argv.slice(2).some((a) => a === '-h' || a === '--help');
+if (flag && (arg === 'archive' || arg === 'watch')) {
+  // These two have their own help. Nothing else is passed on, so no other option can act or fail.
+  if (arg === 'watch') require('../lib/watch').main(['--help']);
+  else { process.argv.splice(3, Infinity, '--help'); require('./archive.js'); }
+} else if (arg === 'help' || (flag && (arg.startsWith('-') || ['scan', 'check', 'report'].includes(arg)))) console.log(HELP);
+else if (arg === 'scan') require('./scan.js');
 else if (arg === 'check') require('./check.js');
 else if (arg === 'report') require('./report.js');
 else if (arg === 'archive') require('./archive.js');
