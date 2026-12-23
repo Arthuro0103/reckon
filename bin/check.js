@@ -5929,8 +5929,13 @@ function helpRunsNothing() {
     for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) cp[k] = no(k);
     const fs = require('node:fs');
     for (const k of ['writeFile', 'writeFileSync', 'appendFile', 'appendFileSync', 'mkdir', 'mkdirSync', 'rename', 'renameSync',
-      'unlink', 'unlinkSync', 'rm', 'rmSync', 'truncate', 'truncateSync', 'createWriteStream', 'openSync', 'open']) fs[k] = no(k);
-    for (const k of ['writeFile', 'appendFile', 'mkdir', 'rename', 'unlink', 'rm', 'truncate', 'open']) fs.promises[k] = no('promises.' + k);
+      'unlink', 'unlinkSync', 'rm', 'rmSync', 'truncate', 'truncateSync', 'createWriteStream']) fs[k] = no(k);
+    // Node 18 loads modules through fs.openSync, so only an open that can write is refused.
+    for (const k of ['open', 'openSync']) {
+      const real = fs[k];
+      fs[k] = (file, flags, ...rest) => (flags === undefined || flags === 'r' || flags === 0 || typeof flags === 'function' ? real(file, flags, ...rest) : no(k)());
+    }
+    for (const k of ['writeFile', 'appendFile', 'mkdir', 'rename', 'unlink', 'rm', 'truncate']) fs.promises[k] = no('promises.' + k);
     process.argv = [process.execPath, ${JSON.stringify(bin)}, ...${JSON.stringify(argv)}];
     require('node:module').runMain();
   `;
