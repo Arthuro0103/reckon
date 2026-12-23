@@ -5914,6 +5914,65 @@ async function onceLeavesTheWatcherAlone() {
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 }
 
+// `reckon --help` used to start the panel, because every word bin/reckon did not know went to
+// server.js. Each form runs in a child where opening a port, starting a process or writing a file
+// throws, with HOME in an empty folder.
+function helpRunsNothing() {
+  const os = require('node:os');
+  const { spawnSync } = require('node:child_process');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'reckon-help-'));
+  const bin = path.join(ROOT, 'bin', 'reckon');
+  const script = (argv) => `
+    const no = (what) => () => { process.stderr.write('TOUCHED ' + what + '\\n'); process.exit(97); };
+    require('node:net').Server.prototype.listen = no('listen');
+    const cp = require('node:child_process');
+    for (const k of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) cp[k] = no(k);
+    const fs = require('node:fs');
+    for (const k of ['writeFile', 'writeFileSync', 'appendFile', 'appendFileSync', 'mkdir', 'mkdirSync', 'rename', 'renameSync',
+      'unlink', 'unlinkSync', 'rm', 'rmSync', 'truncate', 'truncateSync', 'createWriteStream']) fs[k] = no(k);
+    // Node 18 loads modules through fs.openSync, so only an open that can write is refused.
+    for (const k of ['open', 'openSync']) {
+      const real = fs[k];
+      fs[k] = (file, flags, ...rest) => (flags === undefined || flags === 'r' || flags === 0 || typeof flags === 'function' ? real(file, flags, ...rest) : no(k)());
+    }
+    for (const k of ['writeFile', 'appendFile', 'mkdir', 'rename', 'unlink', 'rm', 'truncate']) fs.promises[k] = no('promises.' + k);
+    process.argv = [process.execPath, ${JSON.stringify(bin)}, ...${JSON.stringify(argv)}];
+    require('node:module').runMain();
+  `;
+  try {
+    const general = /^reckon +start the panel/, archive = /^reckon archive +report only/, watch = /^reckon watch — /;
+    const cases = [
+      [['--help'], general], [['-h'], general], [['help'], general], [['--open', '--help'], general],
+      [['scan', '--help'], general], [['scan', '-h'], general], [['check', '--help'], general], [['check', '-h'], general],
+      [['report', '--help'], general], [['report', '-h'], general],
+      [['archive', '--help'], archive], [['archive', '-h'], archive], [['archive', '--run', '--help'], archive],
+      [['archive', '--every', '--help'], archive], [['archive', '--install', '-h'], archive], [['archive', '--uninstall', '--help'], archive],
+      [['watch', '--help'], watch], [['watch', '-h'], watch], [['watch', '--pet', '--help'], watch], [['watch', '--interval', '-h'], watch],
+    ];
+    const run = (argv) => spawnSync(process.execPath, ['-e', script(argv)], { cwd: home, encoding: 'utf8', timeout: 30000, env: { HOME: home, USERPROFILE: home, PATH: home, PORT: '0' } });
+    const wrong = [];
+    for (const [argv, want] of cases) {
+      const r = run(argv);
+      if (r.status !== 0 || r.stderr || !want.test(r.stdout)) wrong.push(`${argv.join(' ')}: status ${r.status}, ${String(r.stderr || r.stdout).slice(0, 80)}`);
+    }
+    if (!wrong.length && !fs.readdirSync(home).length) ok(`help prints to stdout and exits 0 with no port, no process and no file, in ${cases.length} forms`);
+    else fail('a help form did something other than print its help', wrong.slice(0, 4).join(' | '));
+
+    // What is not a request for help still reaches the server, which the child stops at listen().
+    const served = [[], ['--open'], ['foo'], ['foo', '--help']];
+    const lost = served.filter((argv) => !/TOUCHED listen/.test(run(argv).stderr));
+    if (!lost.length) ok('no argument, --open and an unknown word, with or without --help, still start the server');
+    else fail('something that should start the server no longer does', lost.map((a) => `reckon ${a.join(' ')}`).join(' | '));
+
+    // Every option the general help names is one that the code reads.
+    const code = read('server.js') + read('bin/archive.js') + read('lib/watch.js') + read('bin/reckon');
+    const named = [...new Set(run(['help']).stdout.match(/--[a-z][a-z-]*/g) || [])];
+    const unread = named.filter((o) => !code.includes(`'${o}'`));
+    if (named.length && !unread.length) ok(`the ${named.length} options in the general help are all read by the code`);
+    else fail('the help names an option the code does not read', unread.join(', ') || 'none named');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}
+
 async function step(name, fn) {
   console.log('\n' + name);
   try { await fn(); }
@@ -6171,6 +6230,7 @@ async function phase4() {
   await step('memory plan', async () => { await memoryPlan(); });
   await step('phase 4', async () => { await phase4(); });
   await step('agent skills', async () => { await agentSkills(); });
+  await step('help', async () => { helpRunsNothing(); });
   await step('stray draw', async () => { noStrayDraw(); });
   if (!process.env.RECKON_CHECK_CHILD) await step('other platforms', asUnsupportedPlatform);
   console.log(failures ? `\n${failures} FAILURE(S)\n` : '\nall checks passed\n');
